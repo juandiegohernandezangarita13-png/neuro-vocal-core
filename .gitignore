@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+exports/
+media/
+# Keep only the final mentored conversational checkpoint
+checkpoints/*
+!checkpoints/brain_conversational_v4.safetensors
+!checkpoints/brain_conversational_v4.safetensors.rw.npz
+!checkpoints/brain_conversational_v4.safetensors.mentor.json
