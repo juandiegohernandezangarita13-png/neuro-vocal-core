@@ -87,8 +87,9 @@ def _build_dashboard(
     stats.add_row("Active Synapses", f"[bold]{active_synapses:,}[/] (pruned {total_pruned:,})")
     stats.add_row(
         "Learned Formants",
-        f"[yellow]F0={metrics.vocal_state.f0_hz:5.1f}Hz | "
-        f"F1={metrics.vocal_state.f1_hz:4.0f}Hz | F2={metrics.vocal_state.f2_hz:4.0f}Hz[/]",
+        f"[yellow]V={metrics.vocal_state.voicing:.2f} | F0={metrics.vocal_state.f0_hz:5.1f}Hz | "
+        f"F1={metrics.vocal_state.f1_hz:4.0f}Hz | F2={metrics.vocal_state.f2_hz:4.0f}Hz | "
+        f"F3={metrics.vocal_state.f3_hz:4.0f}Hz[/]",
     )
     stats.add_row(
         "Audio Preview [m]",
@@ -139,7 +140,10 @@ def run_trainer(args: argparse.Namespace) -> None:
         graph = build_unified_brain(
             connectome_bundle=bundle,
             num_cochlea=256,
-            num_cortex=args.cortex_neurons,
+            num_a1=max(256, args.cortex_neurons // 4),
+            num_wernicke=max(512, args.cortex_neurons // 2),
+            num_arcuate=512,
+            num_broca=max(256, args.cortex_neurons // 4),
             num_motor=192,
             num_gaba_safety=128,
             device=device,
@@ -151,7 +155,7 @@ def run_trainer(args: argparse.Namespace) -> None:
     gaba = GABASafetyCircuit(graph.regions.gaba_safety, config=GABAConfig(dt_ms=dt_ms))
     cochlea = CochleaTransducer(graph.regions.cochlea_input, device=device, use_mic=False)
     vocal_tract = VocalTractSynthesizer(
-        graph.regions.vocal_motor,
+        graph.regions.motor_cortex_m1,
         dt_ms=dt_ms * args.speed_steps,
         use_speaker=not args.headless,
     )

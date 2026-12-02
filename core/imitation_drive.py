@@ -14,10 +14,11 @@ labels or human keystrokes:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional
+from typing import Dict, Optional, Tuple
 
 import numpy as np
 import torch
+from scipy.fftpack import dct
 
 from core.physics import UnifiedLIFPopulation
 from core.plasticity import ThreeFactorRSTDP
@@ -89,38 +90,147 @@ def compute_cochleagram_similarity(
     return float(np.clip(0.50 * spectral_cos + 0.25 * onset_sim + 0.25 * traj_sim, 0.0, 1.0))
 
 
-class EchoLaliaReflex:
-    """Detects post-utterance silence after speech and triggers cortical-motor echo release."""
+def extract_cochleagram_mfcc(
+    cochleagram: np.ndarray,
+    n_mfcc: int = 13,
+    delta_radius: int = 5,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Extract dynamic MFCC (C1..C12), temporal ΔMFCC derivatives, and log-energy contour."""
+    c = np.asarray(cochleagram, dtype=np.float64)
+    if c.ndim != 2 or c.shape[0] == 0 or c.shape[1] < 2:
+        k = max(1, int(n_mfcc) - 1)
+        t = c.shape[0] if c.ndim == 2 else 0
+        return (
+            np.zeros((t, k), dtype=np.float32),
+            np.zeros((t, k), dtype=np.float32),
+            np.zeros((t,), dtype=np.float32),
+        )
 
-    def __init__(self, motor_slice: slice, dt_ms: float = 1.0) -> None:
-        self.motor_slice = motor_slice
-        self.dt_ms = float(dt_ms)
-        self.alpha_fast = float(np.exp(-dt_ms / 35.0))
-        self.fast_energy: float = 0.0
-        self.primed: bool = False
-        self.echo_timer_ms: float = 0.0
+    log_c = np.log1p(np.maximum(0.0, c) * 20.0)
+    cep = dct(log_c, type=2, axis=1, norm="ortho")
+    k_end = min(int(n_mfcc), cep.shape[1])
+    log_energy = cep[:, 0]
+    mfcc = cep[:, 1:k_end]
 
-    @torch.no_grad()
-    def step(self, band_energies: np.ndarray, i_ext: torch.Tensor) -> bool:
-        """Update speech envelope state and inject motor readiness / echo-lalia drive."""
-        energy = float(np.mean(band_energies)) if band_energies.size > 0 else 0.0
-        self.fast_energy = self.fast_energy * self.alpha_fast + energy * (1.0 - self.alpha_fast)
+    T = mfcc.shape[0]
+    if T <= 1 or delta_radius < 1:
+        dmfcc = np.zeros_like(mfcc)
+    else:
+        r = min(int(delta_radius), max(1, T - 1))
+        padded = np.pad(mfcc, ((r, r), (0, 0)), mode="edge")
+        denom = 2.0 * float(sum(n * n for n in range(1, r + 1)))
+        acc = np.zeros_like(mfcc)
+        for n in range(1, r + 1):
+            acc += float(n) * (padded[r + n : r + n + T] - padded[r - n : r - n + T])
+        dmfcc = acc / max(1.0, denom)
 
-        # Baseline tonic motor readiness (keeps motor pool in 12-30 Hz active regime)
-        i_ext[self.motor_slice] += 0.14
+    return (
+        mfcc.astype(np.float32),
+        dmfcc.astype(np.float32),
+        log_energy.astype(np.float32),
+    )
 
-        if self.fast_energy > 0.085:
-            self.primed = True
-        elif self.primed and self.fast_energy < 0.045:
-            # User just finished speaking -> trigger immediate 320 ms Echo-Lalia release
-            self.primed = False
-            self.echo_timer_ms = 320.0
 
-        if self.echo_timer_ms > 0.0:
-            self.echo_timer_ms = max(0.0, self.echo_timer_ms - self.dt_ms)
-            i_ext[self.motor_slice] += 0.34
-            return True
-        return False
+def compute_frame_mfcc(bands: np.ndarray, n_mfcc: int = 13) -> np.ndarray:
+    """Extract instantaneous C1..C12 MFCC vector from a single 64-band ERB frame."""
+    log_b = np.log1p(np.maximum(0.0, np.asarray(bands, dtype=np.float64)) * 20.0)
+    if log_b.size < 2:
+        return np.zeros(max(1, int(n_mfcc) - 1), dtype=np.float32)
+    cep = dct(log_b, type=2, norm="ortho")
+    return cep[1 : min(int(n_mfcc), cep.shape[0])].astype(np.float32)
+
+
+def compute_mfcc_delta_similarity(
+    c_target: np.ndarray,
+    c_self: np.ndarray,
+    n_mfcc: int = 13,
+) -> Tuple[float, Dict[str, float]]:
+    """Anti-reward-hacking acoustic similarity: frame-aligned MFCC + ΔMFCC + temporal variance penalty."""
+    empty_details = {
+        "mfcc_sim": 0.0,
+        "delta_sim": 0.0,
+        "env_sim": 0.0,
+        "var_penalty": 0.0,
+        "mfcc_std_ratio": 0.0,
+        "flux_ratio": 0.0,
+    }
+    if c_target.size == 0 or c_self.size == 0:
+        return 0.0, empty_details
+
+    ct = np.asarray(c_target, dtype=np.float32)
+    cs = np.asarray(c_self, dtype=np.float32)
+    if float(np.linalg.norm(cs)) < 1e-6:
+        return 0.0, empty_details
+
+    if cs.shape[0] != ct.shape[0]:
+        t_src = np.linspace(0.0, 1.0, cs.shape[0], dtype=np.float64)
+        t_dst = np.linspace(0.0, 1.0, ct.shape[0], dtype=np.float64)
+        aligned = np.empty((ct.shape[0], cs.shape[1]), dtype=np.float32)
+        for ch in range(cs.shape[1]):
+            aligned[:, ch] = np.interp(t_dst, t_src, cs[:, ch]).astype(np.float32)
+        cs = aligned
+
+    mfcc_t, dmfcc_t, env_t = extract_cochleagram_mfcc(ct, n_mfcc=n_mfcc)
+    mfcc_s, dmfcc_s, env_s = extract_cochleagram_mfcc(cs, n_mfcc=n_mfcc)
+    if mfcc_t.shape[0] == 0 or mfcc_s.shape[0] == 0:
+        return 0.0, empty_details
+
+    # Frame weighting: emphasize active speech frames while still checking closures
+    e_min = float(np.min(env_t))
+    e_span = max(1e-5, float(np.max(env_t)) - e_min)
+    act_t = np.clip((env_t - e_min) / e_span, 0.0, 1.0)
+    w_t = 0.25 + 0.75 * act_t
+
+    # 1. Frame-aligned MFCC similarity (zero time averaging!)
+    nt = np.linalg.norm(mfcc_t, axis=1)
+    ns = np.linalg.norm(mfcc_s, axis=1)
+    dots = np.sum(mfcc_t * mfcc_s, axis=1)
+    cos_f = np.where((nt > 1e-6) & (ns > 1e-6), np.clip(dots / np.maximum(1e-8, nt * ns), 0.0, 1.0), 0.0)
+    mean_nt = max(1e-4, float(np.mean(nt)))
+    l2_diff = np.linalg.norm(mfcc_t - mfcc_s, axis=1)
+    l2_f = np.exp(-0.75 * l2_diff / mean_nt)
+    mfcc_sim = float(np.sum(w_t * (0.55 * cos_f + 0.45 * l2_f)) / max(1e-6, float(np.sum(w_t))))
+
+    # 2. Temporal trajectory ΔMFCC similarity
+    dn_t = float(np.linalg.norm(dmfcc_t))
+    dn_s = float(np.linalg.norm(dmfcc_s))
+    if dn_t < 1e-6 or dn_s < 1e-6:
+        delta_sim = 0.0
+    else:
+        delta_cos = float(np.clip(np.sum(dmfcc_t * dmfcc_s) / (dn_t * dn_s + 1e-8), 0.0, 1.0))
+        delta_l2 = float(np.exp(-0.85 * float(np.linalg.norm(dmfcc_t - dmfcc_s)) / (dn_t + 1e-8)))
+        delta_gate = float(min(1.0, dn_s / (0.50 * dn_t + 1e-8)))
+        delta_sim = float(np.clip(0.65 * delta_cos + 0.35 * delta_l2 * delta_gate, 0.0, 1.0))
+
+    # 3. Syllabic log-energy envelope correlation
+    std_et = float(np.std(env_t))
+    std_es = float(np.std(env_s))
+    if env_t.size > 2 and std_et > 1e-5 and std_es > 1e-5:
+        corr = float(np.corrcoef(env_t, env_s)[0, 1])
+        env_sim = float(np.clip(corr, 0.0, 1.0)) if np.isfinite(corr) else 0.0
+    else:
+        env_sim = 0.0
+
+    # 4. Explicit low-temporal-variance penalty (destroys flat hums/drones) + over-flux noise guard
+    std_t = float(np.mean(np.std(mfcc_t, axis=0)))
+    std_s = float(np.mean(np.std(mfcc_s, axis=0)))
+    flux_t = float(np.sqrt(np.mean(dmfcc_t * dmfcc_t)))
+    flux_s = float(np.sqrt(np.mean(dmfcc_s * dmfcc_s)))
+
+    std_ratio = float(min(1.0, std_s / max(1e-5, 0.75 * std_t))) if std_t > 1e-5 else 1.0
+    flux_ratio = float(min(1.0, flux_s / max(1e-5, 0.65 * flux_t))) if flux_t > 1e-5 else 1.0
+    over_flux_pen = 1.0 if (flux_t <= 1e-5 or flux_s <= 2.2 * flux_t) else max(0.30, (2.2 * flux_t) / flux_s)
+    var_penalty = float((std_ratio ** 0.85) * (flux_ratio ** 0.60) * over_flux_pen)
+
+    total = float(np.clip((0.40 * mfcc_sim + 0.40 * delta_sim + 0.20 * env_sim) * var_penalty, 0.0, 1.0))
+    return total, {
+        "mfcc_sim": mfcc_sim,
+        "delta_sim": delta_sim,
+        "env_sim": env_sim,
+        "var_penalty": var_penalty,
+        "mfcc_std_ratio": float(std_s / max(1e-5, std_t)),
+        "flux_ratio": float(flux_s / max(1e-5, flux_t)),
+    }
 
 
 class ImitationDrive:
@@ -208,16 +318,19 @@ class ImitationDrive:
         # --- PHASE 2: Vocal Attempt & Online Acoustic Self-Feedback ---
         last_vocal_state = self.vocal_tract.state
         da_accum = 0.0
+        block_spikes = torch.zeros(self.graph.num_neurons, dtype=torch.float32, device=self.graph.device)
         for b in range(num_blocks):
             self.i_ext.zero_()
-            self.i_ext[self.graph.regions.vocal_motor] += 0.16
+            self.i_ext[self.graph.regions.broca_area] += 0.22
+            self.i_ext[self.graph.regions.motor_cortex_m1] += 0.28
+            block_spikes.zero_()
             for _ in range(self.speed_steps):
-                self._step_snn()
+                block_spikes.add_(self._step_snn().to(dtype=torch.float32))
 
             vocal_audio, last_vocal_state = self.vocal_tract.step(
-                self.lif.spikes,
+                block_spikes,
                 dt_ms=block_dt_ms,
-                cpg_spikes=self.lif.spikes[self.graph.regions.drosophila_core],
+                cpg_spikes=block_spikes[self.graph.regions.drosophila_core],
             )
             voicing_vals.append(last_vocal_state.voicing)
 

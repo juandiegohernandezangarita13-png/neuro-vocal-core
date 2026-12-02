@@ -56,7 +56,10 @@ def test_imitation_drive_50_cycles_learns_and_modifies_motor_weights() -> None:
     graph = build_unified_brain(
         bundle,
         num_cochlea=64,
-        num_cortex=256,
+        num_a1=256,
+        num_wernicke=256,
+        num_arcuate=64,
+        num_broca=192,
         num_motor=48,
         num_gaba_safety=32,
         device=device,
@@ -69,7 +72,7 @@ def test_imitation_drive_50_cycles_learns_and_modifies_motor_weights() -> None:
     )
     gaba = GABASafetyCircuit(graph.regions.gaba_safety, config=GABAConfig(dt_ms=1.0))
     cochlea = CochleaTransducer(graph.regions.cochlea_input, device=device, use_mic=False)
-    vocal = VocalTractSynthesizer(graph.regions.vocal_motor, dt_ms=4.0, use_speaker=False)
+    vocal = VocalTractSynthesizer(graph.regions.motor_cortex_m1, dt_ms=4.0, use_speaker=False)
 
     drive = ImitationDrive(
         graph=graph,
@@ -84,9 +87,9 @@ def test_imitation_drive_50_cycles_learns_and_modifies_motor_weights() -> None:
         prune_min_weight=0.005,
     )
 
-    # Track incoming weights to vocal_motor
-    motor_start = graph.regions.vocal_motor.start
-    motor_stop = graph.regions.vocal_motor.stop
+    # Track incoming weights to motor_cortex_m1
+    motor_start = graph.regions.motor_cortex_m1.start
+    motor_stop = graph.regions.motor_cortex_m1.stop
     motor_edge_mask = (graph.post_idx >= motor_start) & (graph.post_idx < motor_stop)
     initial_motor_weights = graph.weights[motor_edge_mask].clone()
     initial_synapses = graph.num_synapses

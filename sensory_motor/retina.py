@@ -65,6 +65,10 @@ def render_flashcard(
         scale = 1.45 if len(draw_text) == 1 else (0.85 if len(draw_text) <= 2 else (0.62 if len(draw_text) == 3 else 0.50))
         thickness = 3 if len(draw_text) <= 2 else 2
         (tw, th), _ = cv2.getTextSize(draw_text, font, scale, thickness)
+        if len(draw_text) > 1 and tw > size - 6:
+            scale = max(0.28, scale * (size - 6) / max(1, tw))
+            thickness = 1 if scale < 0.38 else thickness
+            (tw, th), _ = cv2.getTextSize(draw_text, font, scale, thickness)
         x = max(2, (size - tw) // 2)
         y = min(size - 4, (size + th) // 2 + (3 if has_tilde else 0))
         cv2.putText(canvas, draw_text, (x, y), font, scale, (0,), thickness, cv2.LINE_AA)
@@ -165,6 +169,12 @@ class RetinaTransducer:
             else:
                 time.sleep(0.01)
 
+    def reset_state(self) -> None:
+        """Clear foveal afterimage and temporal motion buffers between visual fixations."""
+        self.prev_fovea.fill(0.0)
+        self.last_fovea.fill(0.0)
+        self.last_activity.fill(0.0)
+
     def close(self) -> None:
         self._stop_event.set()
         if self._thread is not None and self._thread.is_alive():
@@ -234,13 +244,31 @@ class RetinaTransducer:
         self,
         i_ext: torch.Tensor,
         external_frame: Optional[np.ndarray] = None,
+        is_preformatted_fovea: bool = False,
     ) -> Tuple[np.ndarray, float]:
-        """Process current webcam or flashcard frame and inject currents into `optic_lobe`."""
+        """Process current webcam, POV eye frame, or flashcard and inject currents into `optic_lobe`."""
         if self.num_neurons == 0:
             return self.last_activity, 0.0
 
         if external_frame is not None:
-            fovea = self._preprocess_fovea(external_frame)
+            if is_preformatted_fovea:
+                arr = np.asarray(external_frame, dtype=np.float32)
+                if arr.ndim == 3:
+                    arr = np.mean(arr, axis=2)
+                if arr.size > 0 and float(arr.max()) > 1.0:
+                    arr = arr / 255.0
+                if arr.shape != (self.fovea_size, self.fovea_size):
+                    if arr.size == 0:
+                        arr = np.zeros((self.fovea_size, self.fovea_size), dtype=np.float32)
+                    elif HAS_CV2:
+                        arr = cv2.resize(arr, (self.fovea_size, self.fovea_size), interpolation=cv2.INTER_AREA)
+                    else:
+                        yi = np.linspace(0, max(0, arr.shape[0] - 1), self.fovea_size).astype(int)
+                        xi = np.linspace(0, max(0, arr.shape[1] - 1), self.fovea_size).astype(int)
+                        arr = arr[np.ix_(yi, xi)]
+                fovea = np.clip(arr, 0.0, 1.0).astype(np.float32)
+            else:
+                fovea = self._preprocess_fovea(external_frame)
         elif self.camera_active:
             with self._lock:
                 frame = self._latest_frame.copy() if self._latest_frame is not None else None
@@ -275,3 +303,60 @@ class RetinaTransducer:
                 chars.append(SHADE_CHARS[idx])
             lines.append("".join(chars))
         return lines
+
+
+def decode_retina_frame_b64(frame_b64: str, size: int = 64) -> np.ndarray:
+    """Decode base64 uint8 grayscale bytes (size x size) into normalized float32 [0, 1] image."""
+    import base64
+
+    target = max(8, int(size))
+    if not frame_b64:
+        return np.zeros((target, target), dtype=np.float32)
+    raw = np.frombuffer(base64.b64decode(frame_b64), dtype=np.uint8)
+    expected = target * target
+    if raw.size == expected:
+        return (raw.reshape(target, target).astype(np.float32)) / 255.0
+    if raw.size > expected:
+        return (raw[:expected].reshape(target, target).astype(np.float32)) / 255.0
+    padded = np.zeros(expected, dtype=np.float32)
+    if raw.size > 0:
+        padded[: raw.size] = raw.astype(np.float32) / 255.0
+    return padded.reshape(target, target)
+
+
+def decode_pov_frame_b64(
+    b64_str: str,
+    width: int = 80,
+    height: int = 40,
+    target_size: int = 64,
+) -> np.ndarray:
+    """Decode base64 raw uint8 gray (W*H) or RGB (W*H*3) POV frame and resize to (target_size, target_size)."""
+    import base64
+
+    w = max(1, int(width))
+    h = max(1, int(height))
+    t = max(8, int(target_size))
+    if not b64_str:
+        return np.zeros((t, t), dtype=np.float32)
+    try:
+        raw = np.frombuffer(base64.b64decode(b64_str), dtype=np.uint8)
+    except Exception:
+        return np.zeros((t, t), dtype=np.float32)
+
+    px = w * h
+    if raw.size >= px * 3:
+        rgb = raw[: px * 3].reshape(h, w, 3).astype(np.float32)
+        gray = 0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2]
+    elif raw.size >= px:
+        gray = raw[:px].reshape(h, w).astype(np.float32)
+    else:
+        return np.zeros((t, t), dtype=np.float32)
+
+    if gray.shape != (t, t):
+        if HAS_CV2:
+            gray = cv2.resize(gray, (t, t), interpolation=cv2.INTER_AREA)
+        else:
+            yi = np.linspace(0, max(0, h - 1), t).astype(int)
+            xi = np.linspace(0, max(0, w - 1), t).astype(int)
+            gray = gray[np.ix_(yi, xi)]
+    return np.clip(gray / 255.0, 0.0, 1.0).astype(np.float32)

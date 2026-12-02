@@ -1,0 +1,374 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Neuro-Vocal Core — Cerebro 3D WebGL</title>
+  <link rel="stylesheet" href="/style.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://unpkg.com/three@0.165.0/build/three.module.js",
+        "three/addons/": "https://unpkg.com/three@0.165.0/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <canvas id="brain-canvas"></canvas>
+
+  <!-- View Mode Switcher (Classroom 3D / Brain 3D / POV Eyes / Split + HUD Toggle) -->
+  <nav class="view-switcher" aria-label="Modo de visualización">
+    <button id="btn-view-classroom" class="view-btn active" data-mode="classroom">Salón de Clases 3D</button>
+    <button id="btn-view-pov" class="view-btn" data-mode="pov">Ojos POV</button>
+    <button id="btn-view-brain" class="view-btn" data-mode="brain">Cerebro Estéreo 3D</button>
+    <button id="btn-view-split" class="view-btn" data-mode="split">Ambos (Dividido)</button>
+    <span class="nav-sep"></span>
+    <button id="btn-agent-a" class="view-btn agent-btn active" data-agent="A" title="Cámara POV e inspección del Alumno SNN Bicameral">Alumno SNN</button>
+    <button id="btn-agent-b" class="view-btn agent-btn" data-agent="LLM" title="Cámara POV del Tutor LLM">Tutor LLM</button>
+    <button id="btn-class-mode" class="view-btn bicameral-btn active" title="Alternar Alumno sentado en clase vs libre por el salón">Modo Clase</button>
+    <button id="btn-llm-talk" class="view-btn bicameral-btn" title="Pedir al Tutor LLM que enseñe ahora">Hablar Tutor</button>
+    <button id="btn-toggle-hud" class="view-btn hud-toggle" title="Ocultar / Mostrar paneles HUD [H]">Ocultar HUD (H)</button>
+  </nav>
+
+  <!-- Top-Left: Unified Brain Status, Clock, Controls & Conversation HUD -->
+  <header class="hud-card top-left">
+    <div class="title-row">
+      <div class="title-group">
+        <span class="pulse-dot" id="ws-dot"></span>
+        <h1>NEURO-VOCAL CORE 3D</h1>
+      </div>
+      <div class="badge-group">
+        <button id="btn-sleep-toggle" class="state-pill wake" title="Alternar estado WAKE / SLEEP">WAKE</button>
+        <span class="badge" id="ws-status">Conectando WS...</span>
+        <button class="collapse-btn" title="Minimizar / Expandir panel">−</button>
+      </div>
+    </div>
+
+    <div class="meta-grid">
+      <div><span class="lbl">Neuronas</span><strong id="stat-neurons">—</strong></div>
+      <div><span class="lbl">Sinapsis</span><strong id="stat-synapses">—</strong></div>
+      <div><span class="lbl">Spikes / Frame</span><strong id="stat-active">0</strong></div>
+      <div><span class="lbl">t (s)</span><strong id="stat-sim-time">0.00 s</strong></div>
+      <div><span class="lbl">RTF</span><strong id="stat-rtf">1.00x</strong></div>
+      <div><span class="lbl">Render</span><strong id="stat-fps">60 FPS</strong></div>
+    </div>
+
+    <div class="section-head spaced">
+      <span>Controles en Vivo (Daemon)</span>
+      <span class="hint" id="stat-sim-score">—</span>
+    </div>
+    <div class="cmd-grid" id="brain-controls">
+      <button id="btn-da-pos" class="ctrl-btn da-pos" title="Inyectar dopamina positiva [+]"><span class="kcap">+</span> +DA</button>
+      <button id="btn-da-neg" class="ctrl-btn da-neg" title="Inyectar castigo dopamina [-]"><span class="kcap">-</span> -DA</button>
+      <button id="btn-motor-probe" class="ctrl-btn probe" title="Disparar pulso Broca -> M1 [m]"><span class="kcap">m</span> Motor Probe</button>
+      <button id="btn-prune" class="ctrl-btn" title="Poda homeostática [x]"><span class="kcap">x</span> Prune</button>
+      <button id="btn-grow-cortex" class="ctrl-btn primary" title="Disparar neurogénesis cortical (+2048 neuronas)">+ Neurogénesis</button>
+      <button id="btn-save" class="ctrl-btn" title="Forzar guardado [s]"><span class="kcap">s</span> Save</button>
+    </div>
+    <div class="cmd-status" id="cmd-status">Listo · Atajos: [+] [-] [m] [x] [s]</div>
+
+    <div class="qa-banner" id="qa-banner">
+      <div class="qa-line"><span class="lbl">Pregunta:</span> <span id="qa-question">Esperando estímulo...</span></div>
+      <div class="qa-line"><span class="lbl">Vocalización:</span> <span id="qa-answer" class="accent-text">—</span></div>
+    </div>
+  </header>
+
+  <!-- Bottom-Left: 3D Camera Controls & Anatomical Region Filter -->
+  <aside class="hud-card bottom-left">
+    <div class="section-head">
+      <span>Controles 3D</span>
+      <span class="hint">Arrastra: rotar · Rueda: zoom</span>
+      <button class="collapse-btn" title="Minimizar / Expandir panel">−</button>
+    </div>
+    <div class="btn-row">
+      <button id="btn-pause" class="ctrl-btn primary">Pausar (Espacio)</button>
+      <button id="btn-autorotate" class="ctrl-btn active">Auto-Rotar</button>
+    </div>
+    <div class="btn-row">
+      <button class="ctrl-btn preset-btn" data-view="full">Cerebro Completo</button>
+      <button class="ctrl-btn preset-btn" data-view="speech">Circuito Habla</button>
+      <button class="ctrl-btn preset-btn" data-view="dorsal">Vista Dorsal</button>
+    </div>
+
+    <div class="section-head spaced">
+      <span>Filtro Anatómico</span>
+      <div class="mini-actions">
+        <button id="btn-only-speech" class="mini-btn">Solo Habla</button>
+        <button id="btn-all-regions" class="mini-btn">Todas</button>
+      </div>
+    </div>
+    <div id="region-filters" class="region-grid"></div>
+
+    <div class="section-head spaced">
+      <span>Filamentos Sinápticos & Destello</span>
+    </div>
+    <label class="slider-row">
+      <input type="checkbox" id="chk-synapses" checked />
+      <span>Sinapsis Top-3000 + Cóclea</span>
+      <input type="range" id="rng-syn-opacity" min="0" max="1" step="0.05" value="0.55" />
+    </label>
+    <label class="slider-row">
+      <span>Intensidad Spike</span>
+      <input type="range" id="rng-glow" min="0.5" max="2.5" step="0.1" value="1.3" />
+    </label>
+  </aside>
+
+  <!-- Top-Right: All 8 Anatomical Regions (Hz + ΔW) & Neuromodulators -->
+  <aside class="hud-card top-right">
+    <div class="section-head">
+      <span>Regiones (Hz &amp; ΔW)</span>
+      <span class="hint">Sinapsis</span>
+      <button class="collapse-btn" title="Minimizar / Expandir panel">−</button>
+    </div>
+    <div class="hz-bars" id="hz-bars">
+      <div class="hz-row" data-region="drosophila">
+        <span class="dot" style="background:#3b82f6"></span>
+        <span class="rname">Prefront.Der</span>
+        <div class="bar-track"><div class="bar-fill" id="bar-drosophila" style="background:#3b82f6"></div></div>
+        <strong class="rval" id="hz-drosophila">0.0 Hz</strong>
+        <span class="dwval" id="dw-drosophila">+0.0000</span>
+      </div>
+      <div class="hz-row" data-region="cochlea">
+        <span class="dot" style="background:#38bdf8"></span>
+        <span class="rname">Cóclea Est.</span>
+        <div class="bar-track"><div class="bar-fill" id="bar-cochlea" style="background:#38bdf8"></div></div>
+        <strong class="rval" id="hz-cochlea">0.0 Hz</strong>
+        <span class="dwval" id="dw-cochlea">+0.0000</span>
+      </div>
+      <div class="hz-row" data-region="a1">
+        <span class="dot" style="background:#00e5ff"></span>
+        <span class="rname">A1</span>
+        <div class="bar-track"><div class="bar-fill" id="bar-a1" style="background:#00e5ff"></div></div>
+        <strong class="rval" id="hz-a1">0.0 Hz</strong>
+        <span class="dwval" id="dw-a1">+0.0000</span>
+      </div>
+      <div class="hz-row" data-region="wernicke">
+        <span class="dot" style="background:#b388ff"></span>
+        <span class="rname">Wernicke</span>
+        <div class="bar-track"><div class="bar-fill" id="bar-wernicke" style="background:#b388ff"></div></div>
+        <strong class="rval" id="hz-wernicke">0.0 Hz</strong>
+        <span class="dwval" id="dw-wernicke">+0.0000</span>
+      </div>
+      <div class="hz-row" data-region="arcuate">
+        <span class="dot" style="background:#ffd54f"></span>
+        <span class="rname">Arcuate</span>
+        <div class="bar-track"><div class="bar-fill" id="bar-arcuate" style="background:#ffd54f"></div></div>
+        <strong class="rval" id="hz-arcuate">0.0 Hz</strong>
+        <span class="dwval" id="dw-arcuate">+0.0000</span>
+      </div>
+      <div class="hz-row" data-region="broca">
+        <span class="dot" style="background:#00e676"></span>
+        <span class="rname">Broca</span>
+        <div class="bar-track"><div class="bar-fill" id="bar-broca" style="background:#00e676"></div></div>
+        <strong class="rval" id="hz-broca">0.0 Hz</strong>
+        <span class="dwval" id="dw-broca">+0.0000</span>
+      </div>
+      <div class="hz-row" data-region="m1">
+        <span class="dot" style="background:#ff5722"></span>
+        <span class="rname">M1</span>
+        <div class="bar-track"><div class="bar-fill" id="bar-m1" style="background:#ff5722"></div></div>
+        <strong class="rval" id="hz-m1">0.0 Hz</strong>
+        <span class="dwval" id="dw-m1">+0.0000</span>
+      </div>
+      <div class="hz-row" data-region="gaba">
+        <span class="dot" style="background:#f06292"></span>
+        <span class="rname">GABA</span>
+        <div class="bar-track"><div class="bar-fill" id="bar-gaba" style="background:#f06292"></div></div>
+        <strong class="rval" id="hz-gaba">0.0 Hz</strong>
+        <span class="dwval" id="dw-gaba">+0.0000</span>
+      </div>
+      <div class="hz-row" data-region="optic">
+        <span class="dot" style="background:#3f51b5"></span>
+        <span class="rname">Optic</span>
+        <div class="bar-track"><div class="bar-fill" id="bar-optic" style="background:#3f51b5"></div></div>
+        <strong class="rval" id="hz-optic">0.0 Hz</strong>
+        <span class="dwval" id="dw-optic">+0.0000</span>
+      </div>
+      <div class="hz-row" data-region="neuro">
+        <span class="dot" style="background:#fff8e1"></span>
+        <span class="rname">Neurogénesis</span>
+        <div class="bar-track"><div class="bar-fill" id="bar-neuro" style="background:#fff8e1"></div></div>
+        <strong class="rval" id="hz-neuro">0.0 Hz</strong>
+        <span class="dwval" id="dw-neuro">—</span>
+      </div>
+    </div>
+
+    <div class="section-head spaced">
+      <span>Neuromoduladores &amp; Seguridad</span>
+    </div>
+    <div class="neuro-grid tri">
+      <div><span class="lbl">Dopamine (DA)</span><strong id="val-da">+0.000</strong></div>
+      <div><span class="lbl">ACh</span><strong id="val-ach">1.000</strong></div>
+      <div><span class="lbl">GABA Shunt / Risk</span><strong><span id="val-shunt">0.00</span> (<span id="val-risk">0.0%</span>)</strong></div>
+    </div>
+  </aside>
+
+  <!-- Top-Center: Interactive 3D Classroom Controls, Multimedia Kids Video Player & Laryngeal Gate -->
+  <aside id="classroom-panel" class="hud-card top-center">
+    <div class="section-head">
+      <span>Salón de Clases 3D · Maestro / Alumno</span>
+      <span id="phonation-pill" class="phonation-pill">Reposo · 0.0</span>
+      <button class="collapse-btn" title="Minimizar / Expandir panel">−</button>
+    </div>
+
+    <div class="classroom-tabs">
+      <button id="btn-tab-qa" class="tab-btn active" data-tab="qa">Lección Q&amp;A</button>
+      <button id="btn-tab-video" class="tab-btn" data-tab="video">Video Infantil 3D</button>
+      <span class="hint" id="classroom-phase-lbl">Fase: reposo</span>
+    </div>
+
+    <div id="tab-qa" class="tab-pane">
+      <div class="classroom-form">
+        <input
+          id="classroom-input"
+          type="text"
+          placeholder="Pregunta al alumno (ej: dos más dos)"
+          value="dos más dos"
+        />
+        <select id="classroom-mode" title="Modo de enseñanza">
+          <option value="qa">Q&amp;A</option>
+          <option value="repeat">Repetir</option>
+        </select>
+        <button id="btn-send-lesson" class="ctrl-btn primary">Enviar</button>
+      </div>
+
+      <div class="quick-prompts">
+        <button class="prompt-chip" data-q="dos más dos">2+2</button>
+        <button class="prompt-chip" data-q="uno más uno">1+1</button>
+        <button class="prompt-chip" data-q="cinco menos dos">5-2</button>
+        <button class="prompt-chip" data-q="tres más dos">3+2</button>
+        <button class="prompt-chip" data-q="tres más tres">3+3</button>
+        <button class="prompt-chip" data-q="cuatro menos uno">4-1</button>
+      </div>
+
+      <div class="classroom-actions">
+        <button id="btn-mic-dictate" class="ctrl-btn">Dictar Voz</button>
+        <button id="btn-audio-toggle" class="ctrl-btn active">Audio Aula: ON</button>
+      </div>
+    </div>
+
+    <div id="tab-video" class="tab-pane hidden">
+      <div class="video-controls">
+        <select id="video-lesson-select" title="Seleccionar video o lección infantil">
+          <option value="builtin:numeros">Números 1 al 5 (Voz + Pizarra)</option>
+          <option value="builtin:colores">Colores Primarios (Voz + Pizarra)</option>
+          <option value="builtin:animales">Animales Básicos (Voz + Pizarra)</option>
+          <option value="builtin:silabas">Sílabas Ma-Me-Mi-Mo-Mu</option>
+          <option value="builtin:silabas_p">Sílabas Pa-Pe-Pi-Po-Pu</option>
+          <option value="builtin:silabas_s">Sílabas Sa-Se-Si-So-Su</option>
+          <option value="builtin:silabas_l">Sílabas La-Le-Li-Lo-Lu</option>
+          <option value="builtin:silabas_t">Sílabas Ta-Te-Ti-To-Tu</option>
+          <option value="builtin:silabas_c">Sílabas Ca-Co-Cu / Que-Qui</option>
+          <option value="builtin:silabas_r">Sílabas Ra-Re-Ri-Ro-Ru</option>
+          <option value="builtin:palabras">Vocabulario: Casa, Agua, Sol, Luna...</option>
+          <option value="builtin:frases">Frases: Hola Mundo, Dame Agua...</option>
+        </select>
+        <button id="btn-video-play" class="ctrl-btn primary">Reproducir</button>
+        <button id="btn-video-stop" class="ctrl-btn">Detener</button>
+      </div>
+      <div class="youtube-row">
+        <input
+          id="youtube-url-input"
+          type="url"
+          placeholder="Pegar URL de YouTube infantil (ej. https://youtu.be/...)"
+        />
+        <button id="btn-youtube-load" class="ctrl-btn primary">Cargar YT</button>
+      </div>
+      <div id="yt-status" class="yt-status"></div>
+      <div class="video-file-row">
+        <label class="file-btn">
+          <span>Cargar MP4</span>
+          <input type="file" id="video-file-input" accept="video/mp4,video/webm,video/*" />
+        </label>
+        <label class="chk-inline">
+          <input type="checkbox" id="chk-video-repeat" checked />
+          <span>Repetir en voz alta</span>
+        </label>
+      </div>
+      <div class="av-stats">
+        <span>Optic: <strong id="val-av-optic">0.0 Hz</strong></span>
+        <span>ΔW AV: <strong id="val-av-dw">+0.0000</strong></span>
+        <span>Palabra: <strong id="val-av-word">—</strong></span>
+      </div>
+    </div>
+
+    <div id="reward-badge" class="reward-badge hidden">+DA RECOMPENSA</div>
+
+    <div class="loco-section">
+      <div class="loco-head">
+        <span id="loco-state-pill" class="loco-pill">Caminando</span>
+        <span>Pupitre: <strong id="val-loco-dist">—</strong></span>
+        <span>DA Esp: <strong id="val-loco-da">+0.00</strong></span>
+      </div>
+      <div class="loco-controls">
+        <button id="btn-loco-auto" class="ctrl-btn active">Autónomo</button>
+        <button id="btn-loco-fwd" class="ctrl-btn" data-loco="move_forward">Adelante</button>
+        <button id="btn-loco-bwd" class="ctrl-btn" data-loco="move_backward">Atrás</button>
+        <button id="btn-loco-left" class="ctrl-btn" data-loco="turn_left">Izquierda</button>
+        <button id="btn-loco-right" class="ctrl-btn" data-loco="turn_right">Derecha</button>
+        <button id="btn-loco-sit" class="ctrl-btn primary" data-loco="sit">Sentar</button>
+      </div>
+    </div>
+
+    <div class="retina-row">
+      <canvas id="retina-canvas" width="220" height="110" title="Visión en Primera Persona (POV Ojos del Alumno)"></canvas>
+      <div class="retina-info">
+        <div class="lbl">Visión Ojos (Fóvea vs. Periferia)</div>
+        <div id="gaze-board-badge" class="gaze-badge">Mirada Pizarra: OFF (0%)</div>
+        <div id="retina-fovea-badge" class="phoneme-seq">Fóvea ON/OFF: 0.00 · Periferia: 0.00</div>
+        <div id="classroom-phonemes" class="phoneme-seq">Fonemas: —</div>
+      </div>
+    </div>
+    <video
+      id="blackboard-video"
+      crossorigin="anonymous"
+      playsinline
+      style="position:fixed;left:-9999px;top:-9999px;width:320px;height:180px;opacity:0.001;pointer-events:none"
+    ></video>
+  </aside>
+
+  <!-- Bottom-Right: Live Acoustic Monitor (Mic RMS, Cochlea 80Hz..8kHz & Vocal Tract) -->
+  <aside class="hud-card bottom-right">
+    <div class="section-head">
+      <span>Monitor Acústico &amp; Vocal</span>
+      <span class="hint" id="mic-device">Sin micrófono</span>
+      <button class="collapse-btn" title="Minimizar / Expandir panel">−</button>
+    </div>
+
+    <div class="mic-row">
+      <span class="lbl">Mic RMS</span>
+      <div class="bar-track"><div class="bar-fill mic" id="bar-mic-rms"></div></div>
+      <strong class="rval" id="val-mic-rms">0.0000</strong>
+    </div>
+
+    <div class="spec-wrap">
+      <div class="spec-head">
+        <span class="lbl">Cóclea Estéreo (80Hz..8kHz)</span>
+        <span class="hint" id="ear-binaural-lbl">Izq/Der: 0.00 / 0.00</span>
+      </div>
+      <div id="cochlea-spectrum" class="cochlea-spectrum"></div>
+    </div>
+
+    <div class="neuro-grid vocal-grid">
+      <div><span class="lbl">Voicing</span><strong id="val-voicing">0.000</strong></div>
+      <div><span class="lbl">Asp</span><strong id="val-asp">0.000</strong></div>
+      <div><span class="lbl">F0 (Hz)</span><strong id="val-f0">150.0</strong></div>
+      <div><span class="lbl">F1 (Hz)</span><strong id="val-f1">550</strong></div>
+      <div><span class="lbl">F2 (Hz)</span><strong id="val-f2">1575</strong></div>
+      <div><span class="lbl">F3 (Hz)</span><strong id="val-f3">2550</strong></div>
+    </div>
+  </aside>
+
+  <!-- Live Dual Dialogue Subtitle Banner (Alumno SNN 45k <-> Compañero LLM) -->
+  <div id="dialogue-banner" class="dialogue-banner">
+    <div class="dlg-pill snn"><span class="dlg-who">Alumno SNN (45k):</span> <span id="dlg-snn-text">Explorando...</span></div>
+    <div class="dlg-pill llm"><span class="dlg-who">Compañero LLM:</span> <span id="dlg-llm-text">Listo para conversar</span></div>
+  </div>
+
+  <!-- Event Toast Overlay -->
+  <div id="event-toast" class="event-toast hidden"></div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

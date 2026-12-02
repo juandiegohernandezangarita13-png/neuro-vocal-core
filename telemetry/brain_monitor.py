@@ -1,11 +1,13 @@
-"""Lightweight real-time terminal visualizer for the unified SNN brain.
+"""Pure neuroanatomical real-time monitor for the Drosophila + Speech SNN brain.
 
-Displays:
+Displays ONLY biological & physical telemetry (ZERO canned text/word labels):
 - Biological clock & real-time factor (RTF)
-- Regional firing rates (Drosophila Core, Cochlea, Cortex, Vocal Motor, GABA Safety)
+- Regional firing rates (Hz) & synaptic weight growth (ΔW):
+  Drosophila, Cochlea, A1, Wernicke, Arcuate, Broca, M1, GABA
+- Active anatomical tracts ΔW (Cochlea->A1, A1->Wernicke, Wernicke->Arcuate, Arcuate->Broca, Broca->M1)
 - Neuromodulators (Dopamine, Acetylcholine) & GABA seizure-risk guard
-- Cochlea Gammatone frequency band spectrum (80 Hz - 8000 Hz)
-- Vocal tract physical formants (F0, F1, F2, F3, voicing)
+- Cochlea Gammatone band energies (80 Hz - 8000 Hz)
+- Physical vocal tract acoustics (Voicing, F0, F1, F2, F3, Aspiration)
 """
 
 from __future__ import annotations
@@ -14,6 +16,8 @@ from dataclasses import dataclass, field
 from typing import Dict, List
 
 import numpy as np
+
+from core.topology import REGION_DISPLAY_NAMES
 
 try:
     from rich.console import Console
@@ -28,6 +32,16 @@ except Exception:  # pragma: no cover
 
 
 BAR_CHARS = " ▁▂▃▄▅▆▇█"
+MONITOR_REGION_ORDER: List[str] = [
+    "drosophila_core",
+    "cochlea_input",
+    "auditory_cortex_a1",
+    "wernicke_area",
+    "arcuate_fasciculus",
+    "broca_area",
+    "motor_cortex_m1",
+    "gaba_safety",
+]
 
 
 @dataclass
@@ -37,32 +51,27 @@ class TelemetrySnapshot:
     num_neurons: int
     num_synapses: int
     region_rates_hz: Dict[str, float]
-    dopamine: float
-    acetylcholine: float
-    gaba_shunt: float
-    seizure_risk: float
-    band_energies: np.ndarray
-    vocal_voicing: float
-    vocal_f0: float
-    vocal_f1: float
-    vocal_f2: float
-    vocal_f3: float
-    vocal_vowel: str = "-"
+    region_dw: Dict[str, float] = field(default_factory=dict)
+    tract_dw: Dict[str, float] = field(default_factory=dict)
+    dopamine: float = 0.1
+    acetylcholine: float = 1.0
+    gaba_shunt: float = 0.0
+    seizure_risk: float = 0.0
+    band_energies: np.ndarray = field(default_factory=lambda: np.zeros(64, dtype=np.float32))
+    vocal_voicing: float = 0.0
+    vocal_f0: float = 150.0
+    vocal_f1: float = 550.0
+    vocal_f2: float = 1575.0
+    vocal_f3: float = 2625.0
+    vocal_aspiration: float = 0.0
     mic_device_name: str = "Synthetic/Headless"
     mic_rms: float = 0.0
-    camera_name: str = "Synthetic"
-    retina_preview: List[str] = field(default_factory=list)
-    heard_concept: str = "-"
-    heard_confidence: float = 0.0
-    active_thought: str = "-"
-    speaking_concept: str = "-"
     status_msg: str = ""
 
 
 def _sparkline(values: np.ndarray, width: int = 32) -> str:
     if values.size == 0:
         return ""
-    # Downsample to width bins
     bins = np.array_split(values, width)
     chars = []
     for b in bins:
@@ -73,7 +82,7 @@ def _sparkline(values: np.ndarray, width: int = 32) -> str:
 
 
 class BrainMonitor:
-    """Real-time terminal UI or headless logger."""
+    """Real-time terminal UI or headless logger for pure neural telemetry."""
 
     def __init__(self, interactive: bool = True) -> None:
         self.interactive = bool(interactive and HAS_RICH)
@@ -98,82 +107,77 @@ class BrainMonitor:
         header.add_column(justify="left")
         header.add_column(justify="right")
         header.add_row(
-            f"[bold cyan]NEURO-VOCAL CORE[/] | Neurons: [bold]{snap.num_neurons:,}[/] | Synapses: [bold]{snap.num_synapses:,}[/]",
+            f"[bold cyan]NEURO-VOCAL CONNECTOME[/] | Neurons: [bold]{snap.num_neurons:,}[/] | Synapses: [bold]{snap.num_synapses:,}[/]",
             f"t = [bold green]{snap.sim_time_ms / 1000.0:7.2f} s[/] | RTF = [bold]{snap.real_time_factor:.2f}x[/]",
         )
 
-        # Region rates table
-        rates_tbl = Table(title="Unified SNN Regional Firing Rates", expand=True, box=None)
+        # Anatomical Region Firing Rates & ΔW Table
+        rates_tbl = Table(title="Anatomical Regions (Firing Rate & Incoming ΔW)", expand=True, box=None)
         rates_tbl.add_column("Region", style="cyan")
         rates_tbl.add_column("Rate (Hz)", justify="right")
+        rates_tbl.add_column("Synaptic ΔW", justify="right")
         rates_tbl.add_column("Activity", justify="left")
-        for name, hz in snap.region_rates_hz.items():
-            bar_len = int(np.clip(hz / 4.0, 0, 20))
-            bar = "█" * bar_len + "░" * (20 - bar_len)
-            rates_tbl.add_row(name, f"{hz:6.2f}", f"[green]{bar}[/]")
 
-        # Neuromodulators & GABA safety
-        mod_tbl = Table(title="Neuromodulators & GABA Safety", expand=True, box=None)
-        mod_tbl.add_column("Signal", style="magenta")
+        seen = set()
+        ordered_keys = [k for k in MONITOR_REGION_ORDER if k in snap.region_rates_hz] + [
+            k for k in snap.region_rates_hz if k not in MONITOR_REGION_ORDER
+        ]
+        for key in ordered_keys:
+            if key in seen:
+                continue
+            seen.add(key)
+            hz = float(snap.region_rates_hz.get(key, 0.0))
+            dw = float(snap.region_dw.get(key, 0.0))
+            label = REGION_DISPLAY_NAMES.get(key, key)
+            dw_color = "bright_green" if dw > 1e-5 else ("red" if dw < -1e-5 else "dim")
+            bar_len = int(np.clip(hz / 4.0, 0, 18))
+            bar = "█" * bar_len + "░" * (18 - bar_len)
+            rates_tbl.add_row(label, f"{hz:6.2f}", f"[{dw_color}]{dw:+.5f}[/]", f"[green]{bar}[/]")
+
+        # Neuromodulators & Active Tracts ΔW Table
+        mod_tbl = Table(title="Neuromodulators, GABA & Active Tracts ΔW", expand=True, box=None)
+        mod_tbl.add_column("Signal / Tract", style="magenta")
         mod_tbl.add_column("Value", justify="right")
         da_color = "green" if snap.dopamine >= 0.1 else "red"
         risk_color = "green" if snap.seizure_risk < 0.4 else ("yellow" if snap.seizure_risk < 0.75 else "red")
         mod_tbl.add_row("Dopamine (DA)", f"[{da_color}]{snap.dopamine:+.3f}[/]")
         mod_tbl.add_row("Acetylcholine (ACh)", f"[yellow]{snap.acetylcholine:.3f}[/]")
-        mod_tbl.add_row("GABA Shunt", f"[blue]{snap.gaba_shunt:.3f}[/]")
-        mod_tbl.add_row("Seizure Risk", f"[{risk_color}]{snap.seizure_risk:.1%}[/]")
+        mod_tbl.add_row("GABA Shunt / Risk", f"[blue]{snap.gaba_shunt:.3f}[/] ([{risk_color}]{snap.seizure_risk:.1%}[/])")
+        for t_label, t_dw in snap.tract_dw.items():
+            c = "bright_green" if t_dw > 1e-5 else ("red" if t_dw < -1e-5 else "dim")
+            mod_tbl.add_row(f"Tract {t_label}", f"[{c}]{t_dw:+.5f}[/]")
 
-        # Cochlea & Vocal Tract
-        spec = _sparkline(snap.band_energies, width=48)
+        # Cochlea & Vocal Tract Physical I/O
+        spec = _sparkline(snap.band_energies, width=52)
         io_text = Text()
         io_text.append(
-            f"Mic: {snap.mic_device_name} | RMS={snap.mic_rms:.4f}   "
-            f"Cam: {snap.camera_name}\n",
+            f"Mic: {snap.mic_device_name} | RMS={snap.mic_rms:.4f}\n",
             style="bold green",
         )
         io_text.append("Cochlea (80Hz..8kHz): ", style="bold cyan")
         io_text.append(f"[{spec}]\n", style="bright_cyan")
         io_text.append(
-            f"Vocal Tract: [{snap.vocal_vowel}] Voicing={snap.vocal_voicing:.2f} | "
+            f"Vocal Tract (M1): Voicing={snap.vocal_voicing:.2f} | Asp={snap.vocal_aspiration:.2f} | "
             f"F0={snap.vocal_f0:5.1f}Hz | F1={snap.vocal_f1:5.0f}Hz | "
             f"F2={snap.vocal_f2:5.0f}Hz | F3={snap.vocal_f3:5.0f}Hz\n",
             style="bold yellow",
         )
         io_text.append(
-            f"Heard Words: \"{snap.heard_concept}\" ({snap.heard_confidence:.0%})   ",
-            style="bold bright_green",
-        )
-        io_text.append(
-            f"Active Thought -> Speaking: Thought: [{snap.active_thought}] -> Speaking: \"{snap.speaking_concept}\"\n",
-            style="bold bright_magenta",
-        )
-        io_text.append(
-            "Controls: [1-5] Speak  [b] Babble  [+] Reward  [-] Punish  [t] Teach  [s] Save  [q] Quit",
+            "Controls: [+] +DA  [-] -DA  [m] Broca Motor Probe  [x] Prune  [s] Save  [q] Quit",
             style="dim",
         )
         if snap.status_msg:
             io_text.append(f"\nStatus: {snap.status_msg}", style="bold white")
 
-        retina_txt = Text()
-        if snap.retina_preview:
-            for row in snap.retina_preview:
-                retina_txt.append(f"{row}\n", style="bright_white")
-        else:
-            retina_txt.append("(no retina)", style="dim")
-
         layout = Layout()
         layout.split_column(
             Layout(Panel(header, border_style="cyan"), size=3),
-            Layout(name="mid", size=10),
-            Layout(name="bot", size=10),
+            Layout(name="mid", size=12),
+            Layout(Panel(io_text, title="Pure Sensory-Motor Acoustics", border_style="yellow"), size=8),
         )
         layout["mid"].split_row(
-            Layout(Panel(rates_tbl, border_style="green")),
-            Layout(Panel(mod_tbl, border_style="magenta")),
-        )
-        layout["bot"].split_row(
-            Layout(Panel(io_text, title="Sensory-Motor I/O", border_style="yellow"), ratio=3),
-            Layout(Panel(retina_txt, title="Fovea (16x8)", border_style="bright_cyan"), ratio=1),
+            Layout(Panel(rates_tbl, border_style="green"), ratio=3),
+            Layout(Panel(mod_tbl, border_style="magenta"), ratio=2),
         )
         return layout
 
@@ -181,11 +185,16 @@ class BrainMonitor:
         if self._live is not None:
             self._live.update(self._build_renderable(snap))
         else:
-            cortex_hz = snap.region_rates_hz.get("auditory_vocal_cortex", 0.0)
-            core_hz = snap.region_rates_hz.get("drosophila_core", 0.0)
+            r = snap.region_rates_hz
+            dw = snap.region_dw
             print(
                 f"[t={snap.sim_time_ms:7.0f}ms | RTF={snap.real_time_factor:.2f}x] "
-                f"Core={core_hz:5.1f}Hz Cortex={cortex_hz:5.1f}Hz "
-                f"DA={snap.dopamine:+.2f} GABA={snap.gaba_shunt:.2f} "
-                f"F0={snap.vocal_f0:.0f}Hz F1={snap.vocal_f1:.0f}Hz F2={snap.vocal_f2:.0f}Hz"
+                f"Dros={r.get('drosophila_core', 0.0):4.1f}Hz(Δ{dw.get('drosophila_core', 0.0):+.4f}) "
+                f"A1={r.get('auditory_cortex_a1', 0.0):4.1f}Hz(Δ{dw.get('auditory_cortex_a1', 0.0):+.4f}) "
+                f"Wern={r.get('wernicke_area', 0.0):4.1f}Hz(Δ{dw.get('wernicke_area', 0.0):+.4f}) "
+                f"Arc={r.get('arcuate_fasciculus', 0.0):4.1f}Hz(Δ{dw.get('arcuate_fasciculus', 0.0):+.4f}) "
+                f"Broca={r.get('broca_area', 0.0):4.1f}Hz(Δ{dw.get('broca_area', 0.0):+.4f}) "
+                f"M1={r.get('motor_cortex_m1', 0.0):4.1f}Hz(Δ{dw.get('motor_cortex_m1', 0.0):+.4f}) | "
+                f"DA={snap.dopamine:+.2f} GABA={snap.gaba_shunt:.2f} V={snap.vocal_voicing:.2f} "
+                f"F0={snap.vocal_f0:.0f} F1={snap.vocal_f1:.0f} F2={snap.vocal_f2:.0f} F3={snap.vocal_f3:.0f}"
             )

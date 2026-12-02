@@ -12,16 +12,20 @@ from __future__ import annotations
 
 import collections
 import threading
+import os
 from typing import Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
 from scipy import signal
 
-try:
-    import sounddevice as sd
-except Exception:  # pragma: no cover - optional in headless environments
+if os.environ.get("NEURO_HEADLESS") == "1":
     sd = None
+else:
+    try:
+        import sounddevice as sd
+    except Exception:  # pragma: no cover - optional in headless environments
+        sd = None
 
 
 def hz_to_erb(f_hz: np.ndarray | float) -> np.ndarray | float:

@@ -259,7 +259,11 @@ def load_or_build_connectome(
 ) -> Dict[str, object]:
     """Load cached .pt connectome, parse FlyWire CSV, or generate synthetic fallback."""
     if output_path.exists() and not force_synthetic and input_csv is None and url is None:
-        return torch.load(output_path, map_location="cpu", weights_only=False)
+        bundle = torch.load(output_path, map_location="cpu", weights_only=False)
+        source = str(bundle.get("metadata", {}).get("source", ""))
+        cached_n = int(bundle["positions"].shape[0])
+        if source != "synthetic_drosophila_v1" or cached_n == int(num_neurons):
+            return bundle
 
     bundle: Optional[Dict[str, object]] = None
     if input_csv is not None and input_csv.exists():

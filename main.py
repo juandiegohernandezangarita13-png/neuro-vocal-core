@@ -1,12 +1,12 @@
-"""Main continuous biological clock loop for the Homogeneous Neuromorphic Brain.
+"""Real-time biological clock & telemetry runner for the pure anatomical SNN brain.
 
-Runs a real-time 1.0 ms (configurable) continuous SNN simulation unifying:
-- FlyWire Drosophila melanogaster core connectome
-- Gammatone Cochlea (80 Hz - 8000 Hz)
-- Auditory/Vocal Cortical Reverberation Reservoir
-- Physical Formant Vocal Tract Synthesizer
+Executes a continuous spiking neural simulation unifying:
+- Drosophila melanogaster core connectome (`drosophila_core`)
+- Gammatone Cochlea -> Auditory Cortex A1 -> Wernicke Area (`cochlea_input`, `auditory_cortex_a1`, `wernicke_area`)
+- Bidirectional Arcuate Fasciculus (`arcuate_fasciculus`)
+- Broca Motor Sequence Generator -> M1 -> Physical LF Vocal Tract (`broca_area`, `motor_cortex_m1`)
 - Global GABAergic Safety Circuit & 3-Factor R-STDP Plasticity
-- Encrypted `safetensors` state checkpointing & interactive reward/punishment triggers
+- Encrypted `safetensors` checkpointing with connectome trace persistence
 """
 
 from __future__ import annotations
@@ -27,24 +27,14 @@ from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 from safetensors.torch import load as safetensors_load
 from safetensors.torch import save as safetensors_save
 
-from core.auditory_decoder import CONVERSATIONAL_INTENTS, SpikingAuditoryDecoder
-from core.imitation_drive import EchoLaliaReflex
-from core.lexicon import ALL_LEXICON_WORDS
 from core.physics import LIFConfig, UnifiedLIFPopulation
 from core.plasticity import RSTDPConfig, ThreeFactorRSTDP
+from core.rust_backend import RUST_AVAILABLE, RustSNNBackend
 from core.safety_gaba import GABAConfig, GABASafetyCircuit
-from core.semantic_mind import SemanticMind
-from core.topology import (
-    RegionSlices,
-    UnifiedBrainGraph,
-    apply_lateral_motor_wta,
-    build_unified_brain,
-    expand_graph_with_vision,
-)
+from core.topology import RegionSlices, UnifiedBrainGraph, build_unified_brain, get_all_broca_exc_indices
 from data.download_connectome import load_or_build_connectome
 from sensory_motor.cochlea import CochleaTransducer
-from sensory_motor.retina import RetinaTransducer
-from sensory_motor.vocal_tract import VocalTractSynthesizer
+from sensory_motor.vocal_tract import VocalTractSynthesizer, decode_broca_active_phoneme
 from telemetry.brain_monitor import BrainMonitor, TelemetrySnapshot
 
 if os.name == "nt":
@@ -68,14 +58,25 @@ def save_encrypted_checkpoint(
     rstdp: ThreeFactorRSTDP,
     sim_time_ms: float,
     passphrase: str,
+    baseline_weights: Optional[torch.Tensor] = None,
+    connectome_trace: Optional[Dict[str, object]] = None,
 ) -> pathlib.Path:
-    """Serialize unified SNN state via safetensors and encrypt with PBKDF2 + Fernet."""
+    """Serialize unified SNN state & connectome trace via safetensors + PBKDF2 Fernet."""
+    if baseline_weights is not None and baseline_weights.numel() == graph.num_synapses:
+        base_w = baseline_weights
+    elif graph.baseline_weights is not None and graph.baseline_weights.numel() == graph.num_synapses:
+        base_w = graph.baseline_weights
+    else:
+        base_w = graph.weights
+    trace_payload = connectome_trace if connectome_trace is not None else graph.connectome_trace
+
     tensors: Dict[str, torch.Tensor] = {
         "positions": graph.positions.detach().cpu(),
         "is_inhibitory": graph.is_inhibitory.detach().cpu().to(torch.uint8),
         "pre_idx": graph.pre_idx.detach().cpu(),
         "post_idx": graph.post_idx.detach().cpu(),
         "weights": graph.weights.detach().cpu(),
+        "baseline_weights": base_w.detach().cpu().clone(),
         "is_plastic": graph.is_plastic.detach().cpu().to(torch.uint8),
         "v": lif.v.detach().cpu(),
         "i_syn": lif.i_syn.detach().cpu(),
@@ -95,6 +96,7 @@ def save_encrypted_checkpoint(
             {k: [v.start, v.stop] for k, v in graph.regions.as_dict().items()}
         ),
         "num_neurons": str(graph.num_neurons),
+        "connectome_trace": json.dumps(trace_payload),
     }
 
     raw_bytes = safetensors_save(tensors, metadata=metadata)
@@ -106,34 +108,74 @@ def save_encrypted_checkpoint(
     return path
 
 
+def _decrypt_safetensors_raw(path: pathlib.Path, passphrase: str) -> bytes:
+    blob = path.read_bytes()
+    if len(blob) < 17:
+        raise ValueError(f"Corrupted encrypted checkpoint: {path}")
+    salt, token = blob[:16], blob[16:]
+    return Fernet(_derive_fernet_key(passphrase, salt)).decrypt(token)
+
+
+def read_checkpoint_metadata(path: pathlib.Path, passphrase: str) -> Dict[str, object]:
+    """Decrypt checkpoint header only and return regions + connectome_trace."""
+    raw_bytes = _decrypt_safetensors_raw(path, passphrase)
+    header_len = int.from_bytes(raw_bytes[:8], "little")
+    header_json = json.loads(raw_bytes[8 : 8 + header_len].decode("utf-8"))
+    meta = header_json.get("__metadata__", {})
+    return {
+        "num_neurons": int(meta.get("num_neurons", 0)),
+        "regions": json.loads(meta["regions"]) if "regions" in meta else {},
+        "connectome_trace": json.loads(meta["connectome_trace"]) if "connectome_trace" in meta else {},
+    }
+
+
 def load_encrypted_checkpoint(
     path: pathlib.Path,
     device: torch.device,
     passphrase: str,
     dt_ms: float = 1.0,
 ) -> Tuple[UnifiedBrainGraph, UnifiedLIFPopulation, ThreeFactorRSTDP, float]:
-    """Decrypt and restore unified SNN state from an encrypted safetensors file."""
-    blob = path.read_bytes()
-    if len(blob) < 17:
-        raise ValueError(f"Corrupted encrypted checkpoint: {path}")
-    salt, token = blob[:16], blob[16:]
-    raw_bytes = Fernet(_derive_fernet_key(passphrase, salt)).decrypt(token)
+    """Decrypt and restore unified anatomical SNN state from safetensors checkpoint."""
+    raw_bytes = _decrypt_safetensors_raw(path, passphrase)
     tensors = safetensors_load(raw_bytes)
 
-    # Parse exact region slices from safetensors JSON header
     header_len = int.from_bytes(raw_bytes[:8], "little")
     header_json = json.loads(raw_bytes[8 : 8 + header_len].decode("utf-8"))
-    meta_regions = json.loads(header_json["__metadata__"]["regions"])
+    meta = header_json["__metadata__"]
+    meta_regions = json.loads(meta["regions"])
     n_total = int(tensors["v"].numel())
-    regions = RegionSlices(
-        drosophila_core=slice(*meta_regions["drosophila_core"]),
-        cochlea_input=slice(*meta_regions["cochlea_input"]),
-        auditory_vocal_cortex=slice(*meta_regions["auditory_vocal_cortex"]),
-        vocal_motor=slice(*meta_regions["vocal_motor"]),
-        gaba_safety=slice(*meta_regions["gaba_safety"]),
-        optic_lobe=slice(*meta_regions.get("optic_lobe", [0, 0])),
-        multimodal_association=slice(*meta_regions.get("multimodal_association", [0, 0])),
-    )
+
+    if "auditory_cortex_a1" in meta_regions:
+        regions = RegionSlices(
+            drosophila_core=slice(*meta_regions["drosophila_core"]),
+            cochlea_input=slice(*meta_regions["cochlea_input"]),
+            auditory_cortex_a1=slice(*meta_regions["auditory_cortex_a1"]),
+            wernicke_area=slice(*meta_regions["wernicke_area"]),
+            arcuate_fasciculus=slice(*meta_regions["arcuate_fasciculus"]),
+            broca_area=slice(*meta_regions["broca_area"]),
+            motor_cortex_m1=slice(*meta_regions["motor_cortex_m1"]),
+            gaba_safety=slice(*meta_regions["gaba_safety"]),
+            optic_lobe=slice(*meta_regions.get("optic_lobe", [0, 0])),
+            multimodal_association=slice(*meta_regions.get("multimodal_association", [0, 0])),
+        )
+    elif "auditory_vocal_cortex" in meta_regions:
+        # Backward compatibility for legacy v1-v4 checkpoints (e.g. brain_conversational_v4)
+        c_s, c_e = meta_regions["auditory_vocal_cortex"]
+        edges = [c_s + (k * (c_e - c_s)) // 4 for k in range(5)]
+        regions = RegionSlices(
+            drosophila_core=slice(*meta_regions["drosophila_core"]),
+            cochlea_input=slice(*meta_regions["cochlea_input"]),
+            auditory_cortex_a1=slice(edges[0], edges[1]),
+            wernicke_area=slice(edges[1], edges[2]),
+            arcuate_fasciculus=slice(edges[2], edges[3]),
+            broca_area=slice(edges[3], edges[4]),
+            motor_cortex_m1=slice(*meta_regions["vocal_motor"]),
+            gaba_safety=slice(*meta_regions["gaba_safety"]),
+            optic_lobe=slice(*meta_regions.get("optic_lobe", [0, 0])),
+            multimodal_association=slice(*meta_regions.get("multimodal_association", [0, 0])),
+        )
+    else:
+        raise KeyError(f"Unsupported checkpoint region schema: {list(meta_regions.keys())}")
 
     graph = UnifiedBrainGraph(
         num_neurons=n_total,
@@ -146,6 +188,15 @@ def load_encrypted_checkpoint(
         is_plastic=tensors["is_plastic"].bool(),
         device=device,
     )
+    if "connectome_trace" in meta:
+        try:
+            graph.connectome_trace = json.loads(meta["connectome_trace"])
+        except Exception:
+            graph.connectome_trace = {}
+    if "baseline_weights" in tensors and tensors["baseline_weights"].numel() == graph.num_synapses:
+        graph.baseline_weights = tensors["baseline_weights"].to(device=device, dtype=torch.float32)
+    else:
+        graph.baseline_weights = graph.snapshot_weights()
 
     lif = UnifiedLIFPopulation(n_total, device=device, config=LIFConfig(dt_ms=dt_ms))
     lif.v.copy_(tensors["v"].to(device))
@@ -154,7 +205,20 @@ def load_encrypted_checkpoint(
     lif.theta_adapt.copy_(tensors["theta_adapt"].to(device))
     lif.rate_hz.copy_(tensors["rate_hz"].to(device))
 
-    rstdp = ThreeFactorRSTDP(graph, config=RSTDPConfig(dt_ms=dt_ms))
+    qa_meta = graph.connectome_trace.get("qa_vocal_training", {}) if isinstance(graph.connectome_trace, dict) else {}
+    syn_meta = graph.connectome_trace.get("broca_synfire_clock", {}) if isinstance(graph.connectome_trace, dict) else {}
+    saved_max_exc = qa_meta.get("max_incoming_exc") if isinstance(qa_meta, dict) else None
+    if saved_max_exc is not None:
+        eff_max_exc = float(saved_max_exc)
+    elif isinstance(syn_meta, dict) and syn_meta.get("wire_topographic_arcuate"):
+        eff_max_exc = 18.0
+    else:
+        eff_max_exc = 7.5
+    rstdp = ThreeFactorRSTDP(
+        graph,
+        config=RSTDPConfig(dt_ms=dt_ms, max_incoming_exc=eff_max_exc),
+        apply_initial_scaling=False,
+    )
     rstdp.x_pre.copy_(tensors["x_pre"].to(device))
     rstdp.x_post.copy_(tensors["x_post"].to(device))
     rstdp.eligibility.copy_(tensors["eligibility"].to(device))
@@ -166,39 +230,10 @@ def load_encrypted_checkpoint(
     return graph, lif, rstdp, sim_time_ms
 
 
-def expand_checkpoint_with_vision(
-    graph: UnifiedBrainGraph,
-    lif: UnifiedLIFPopulation,
-    rstdp: ThreeFactorRSTDP,
-    num_optic: int = 4096,
-    num_multimodal: int = 4096,
-) -> Tuple[UnifiedBrainGraph, UnifiedLIFPopulation, ThreeFactorRSTDP]:
-    """Expand a 5-region checkpoint (v1-v4) with optic_lobe + multimodal_association."""
-    if graph.regions.optic_lobe.stop > graph.regions.optic_lobe.start:
-        return graph, lif, rstdp
-
-    n_old = graph.num_neurons
-    new_graph = expand_graph_with_vision(graph, num_optic=num_optic, num_multimodal=num_multimodal)
-    new_lif = UnifiedLIFPopulation(new_graph.num_neurons, device=new_graph.device, config=lif.cfg)
-    new_lif.v[:n_old].copy_(lif.v)
-    new_lif.i_syn[:n_old].copy_(lif.i_syn)
-    new_lif.refrac_ms[:n_old].copy_(lif.refrac_ms)
-    new_lif.theta_adapt[:n_old].copy_(lif.theta_adapt)
-    new_lif.rate_hz[:n_old].copy_(lif.rate_hz)
-
-    new_rstdp = ThreeFactorRSTDP(new_graph, config=rstdp.cfg)
-    new_rstdp.x_pre[:n_old].copy_(rstdp.x_pre)
-    new_rstdp.x_post[:n_old].copy_(rstdp.x_post)
-    new_rstdp.dopamine = rstdp.dopamine
-    new_rstdp.acetylcholine = rstdp.acetylcholine
-    return new_graph, new_lif, new_rstdp
-
-
 def _poll_key_nonblocking() -> Optional[str]:
     if os.name == "nt":
         if msvcrt.kbhit():
-            ch = msvcrt.getwch()
-            return ch.lower()
+            return msvcrt.getwch().lower()
         return None
     import select
 
@@ -209,7 +244,196 @@ def _poll_key_nonblocking() -> Optional[str]:
     return None
 
 
+@torch.no_grad()
+def _compute_key_tract_dw(
+    graph: UnifiedBrainGraph,
+    baseline_weights: torch.Tensor,
+) -> Dict[str, float]:
+    if baseline_weights.numel() != graph.num_synapses:
+        return {}
+    dw_mag = graph.weights.abs() - baseline_weights.to(device=graph.device, dtype=torch.float32).abs()
+    pairs = [
+        ("Cochlea->A1", "cochlea_input", "auditory_cortex_a1"),
+        ("A1->Wernicke", "auditory_cortex_a1", "wernicke_area"),
+        ("Wernicke->Arcuate", "wernicke_area", "arcuate_fasciculus"),
+        ("Arcuate->Broca", "arcuate_fasciculus", "broca_area"),
+        ("Broca->M1", "broca_area", "motor_cortex_m1"),
+    ]
+    res: Dict[str, float] = {}
+    for label, pre_r, post_r in pairs:
+        mask = graph.tract_edge_mask(pre_r, post_r) & graph.is_plastic
+        res[label] = float(dw_mag[mask].mean().item()) if mask.any() else 0.0
+    return res
+
+
+def run_attach_live_client(args: argparse.Namespace) -> None:
+    """Attach local mic/speaker/TUI peripherals to a running `brain_daemon.py` instance."""
+    from brain_daemon import BrainDaemonClient
+
+    client = BrainDaemonClient(host=str(args.live_host), port=int(args.live_port), timeout=3.0)
+    st = client.status()
+    regs = st["regions"]
+    dt_ms = float(args.dt)
+    substeps = max(1, int(args.substeps))
+    n_total = int(st["num_neurons"])
+
+    s_coch = slice(*regs["cochlea_input"])
+    s_m1 = slice(*regs["motor_cortex_m1"])
+    s_dros = slice(*regs["drosophila_core"])
+
+    cochlea = CochleaTransducer(
+        s_coch,
+        device=torch.device("cpu"),
+        use_mic=not args.headless,
+        mic_gain=args.mic_gain,
+        mic_device=args.mic_device,
+    )
+    vocal_tract = VocalTractSynthesizer(
+        s_m1,
+        dt_ms=dt_ms,
+        use_speaker=not args.headless,
+        require_phonation_gate=True,
+        use_articulated_diphones=True,
+    )
+    monitor = BrainMonitor(interactive=not args.headless)
+    use_tui = not bool(args.headless or getattr(args, "no_tui", False))
+    i_ext = torch.zeros(n_total, dtype=torch.float32)
+    step_spikes = torch.zeros(n_total, dtype=torch.float32)
+    dummy_band = {name: 0.0 for name in regs}
+
+    sim_time_ms = float(st["sim_time_ms"])
+    max_sim_ms = sim_time_ms + args.duration * 1000.0 if args.duration is not None else None
+    last_ui_wall = time.perf_counter()
+    last_sim_ui = sim_time_ms
+    status_msg = f"Attached LIVE -> ws://{args.live_host}:{args.live_port} | State={st['state']}"
+    if use_tui:
+        monitor.start()
+    try:
+        while max_sim_ms is None or sim_time_ms < max_sim_ms:
+            t0 = time.perf_counter()
+            i_ext.zero_()
+            band_energies, salience = cochlea.step(dt_ms, sim_time_ms, i_ext)
+            coch_list = [float(x) for x in i_ext[s_coch]]
+            if len(band_energies) >= 64:
+                bands_32 = [
+                    round(float((band_energies[2 * i] + band_energies[2 * i + 1]) * 0.5), 3)
+                    for i in range(32)
+                ]
+            else:
+                bands_32 = [round(float(x), 3) for x in band_energies[:32]]
+
+            try:
+                res = client.cmd(
+                    {
+                        "cmd": "step_block",
+                        "substeps": substeps,
+                        "cochlea_currents": coch_list,
+                        "salience": float(salience),
+                        "mic_rms": float(cochlea.last_mic_rms),
+                        "mic_device": cochlea.mic_device_name,
+                        "cochlea_bands": bands_32,
+                        "apply_plasticity": True,
+                        "question": f"Mic RMS {cochlea.last_mic_rms:.3f}" if salience > 0.12 else "",
+                        "vocal_state": {
+                            "voicing": float(vocal_tract.state.voicing),
+                            "f0_hz": float(vocal_tract.state.f0_hz),
+                            "f1_hz": float(vocal_tract.state.f1_hz),
+                            "f2_hz": float(vocal_tract.state.f2_hz),
+                            "f3_hz": float(vocal_tract.state.f3_hz),
+                            "aspiration": float(vocal_tract.state.aspiration),
+                        },
+                    }
+                )
+            except (OSError, RuntimeError):
+                break
+            sim_time_ms = float(res["sim_time_ms"])
+            step_spikes.zero_()
+            step_spikes[s_m1] = torch.tensor(res["motor_spikes"], dtype=torch.float32)
+            step_spikes[s_dros] = torch.tensor(res["dros_spikes"], dtype=torch.float32)
+
+            gate_open = bool(res.get("phonation_gate", False))
+            active_ph = str(res.get("active_phoneme", "_"))
+            _, vocal_state = vocal_tract.step(
+                step_spikes,
+                dt_ms=dt_ms,
+                cpg_spikes=step_spikes[s_dros],
+                enqueue_speaker=(not args.headless) and gate_open,
+                phonation_gate=gate_open,
+                active_phoneme=active_ph,
+            )
+
+            key = _poll_key_nonblocking() if use_tui else None
+            if key in ("+", "=", "r"):
+                r = client.cmd({"cmd": "inject_reward", "delta": 0.85})
+                status_msg = f"LIVE Dopamine BURST (+0.85) -> DA={r['dopamine']:+.3f}"
+            elif key in ("-", "_", "p"):
+                r = client.cmd({"cmd": "inject_reward", "delta": -0.85})
+                status_msg = f"LIVE Dopamine DIP (-0.85) -> DA={r['dopamine']:+.3f}"
+            elif key == "m":
+                client.cmd({"cmd": "motor_probe", "duration_ms": 250.0})
+                status_msg = "LIVE Broca Motor Probe -> M1"
+            elif key == "x":
+                r = client.cmd({"cmd": "prune", "min_weight": 0.01})
+                status_msg = f"LIVE Pruned {r['pruned']} weak synapses"
+            elif key == "s":
+                r = client.cmd({"cmd": "save_now"})
+                status_msg = f"LIVE Autosave -> {r['path']} (#{r['save_count']})"
+            elif key == "q":
+                break
+
+            now = time.perf_counter()
+            if use_tui and (
+                (now - last_ui_wall) >= 0.085 or (max_sim_ms is not None and sim_time_ms >= max_sim_ms)
+            ):
+                wall_dt = max(1e-6, now - last_ui_wall)
+                sim_dt = sim_time_ms - last_sim_ui
+                rtf = (sim_dt / 1000.0) / wall_dt
+                cur_st = client.status()
+                monitor.update(
+                    TelemetrySnapshot(
+                        sim_time_ms=sim_time_ms,
+                        real_time_factor=rtf,
+                        num_neurons=int(cur_st["num_neurons"]),
+                        num_synapses=int(cur_st["num_synapses"]),
+                        region_rates_hz={k: float(v) for k, v in cur_st["region_rates_hz"].items()},
+                        region_dw={k: float(v) for k, v in cur_st.get("region_dw", dummy_band).items()},
+                        tract_dw={},
+                        dopamine=float(cur_st["dopamine"]),
+                        acetylcholine=float(cur_st["acetylcholine"]),
+                        gaba_shunt=float(cur_st["gaba_shunt"]),
+                        seizure_risk=float(cur_st["seizure_risk"]),
+                        band_energies=band_energies,
+                        vocal_voicing=vocal_state.voicing,
+                        vocal_f0=vocal_state.f0_hz,
+                        vocal_f1=vocal_state.f1_hz,
+                        vocal_f2=vocal_state.f2_hz,
+                        vocal_f3=vocal_state.f3_hz,
+                        vocal_aspiration=vocal_state.aspiration,
+                        mic_device_name=cochlea.mic_device_name,
+                        mic_rms=cochlea.last_mic_rms,
+                        status_msg=status_msg,
+                    )
+                )
+                last_ui_wall = now
+                last_sim_ui = sim_time_ms
+
+            if not args.fast:
+                rem = (dt_ms / 1000.0) - (time.perf_counter() - t0)
+                if rem > 0.0:
+                    time.sleep(rem)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if use_tui:
+            monitor.stop()
+        cochlea.close()
+        vocal_tract.close()
+
+
 def run_simulation(args: argparse.Namespace) -> None:
+    if getattr(args, "attach_live", False):
+        run_attach_live_client(args)
+        return
     if args.device == "auto":
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     else:
@@ -223,8 +447,11 @@ def run_simulation(args: argparse.Namespace) -> None:
         graph, lif, rstdp, sim_time_ms = load_encrypted_checkpoint(
             args.checkpoint, device=device, passphrase=args.passphrase, dt_ms=step_dt
         )
-        if not args.no_vision and graph.regions.optic_lobe.stop == graph.regions.optic_lobe.start:
-            graph, lif, rstdp = expand_checkpoint_with_vision(graph, lif, rstdp)
+        baseline_weights = (
+            graph.baseline_weights
+            if graph.baseline_weights is not None
+            else graph.snapshot_weights()
+        )
     else:
         bundle = load_or_build_connectome(
             output_path=args.connectome,
@@ -234,15 +461,18 @@ def run_simulation(args: argparse.Namespace) -> None:
         graph = build_unified_brain(
             connectome_bundle=bundle,
             num_cochlea=256,
-            num_cortex=args.cortex_neurons,
+            num_a1=1024,
+            num_wernicke=1536,
+            num_arcuate=512,
+            num_broca=1024,
             num_motor=192,
             num_gaba_safety=128,
-            num_optic=0 if args.no_vision else 4096,
-            num_multimodal=0 if args.no_vision else 4096,
             device=device,
         )
         lif = UnifiedLIFPopulation(graph.num_neurons, device=device, config=LIFConfig(dt_ms=step_dt))
         rstdp = ThreeFactorRSTDP(graph, config=RSTDPConfig(dt_ms=step_dt))
+        baseline_weights = graph.snapshot_weights()
+        graph.baseline_weights = baseline_weights
         sim_time_ms = 0.0
 
     gaba_safety = GABASafetyCircuit(
@@ -255,38 +485,49 @@ def run_simulation(args: argparse.Namespace) -> None:
         mic_gain=args.mic_gain,
         mic_device=args.mic_device,
     )
-    retina = RetinaTransducer(
-        graph.regions.optic_lobe,
-        device=device,
-        camera_device=args.camera_device,
-        use_camera=not (args.headless or args.no_camera or args.no_vision),
-    )
     vocal_tract = VocalTractSynthesizer(
-        graph.regions.vocal_motor,
+        graph.regions.motor_cortex_m1,
         dt_ms=dt_ms,
         use_speaker=not args.headless,
+        require_phonation_gate=True,
+        use_articulated_diphones=True,
     )
-    echo_lalia = EchoLaliaReflex(graph.regions.vocal_motor, dt_ms=dt_ms)
-    semantic_mind = SemanticMind(
-        graph, concepts=ALL_LEXICON_WORDS, assembly_size=60, wire_synapses=False
-    )
-    auditory_decoder = SpikingAuditoryDecoder(
-        num_neurons=2048, num_bands=cochlea.num_bands, intents=CONVERSATIONAL_INTENTS
-    )
-    if args.checkpoint is not None:
-        semantic_mind.load_transitions(args.checkpoint)
-        auditory_decoder.load(args.checkpoint)
+    broca_exc_idx = get_all_broca_exc_indices(graph)
     monitor = BrainMonitor(interactive=not args.headless)
 
+    rust_backend: Optional[RustSNNBackend] = None
+    if RUST_AVAILABLE and device.type == "cpu" and not args.no_rust:
+        rust_backend = RustSNNBackend(graph=graph, lif=lif, rstdp=rstdp, gaba=gaba_safety)
+        backend_tag = "Rust+Rayon"
+    else:
+        backend_tag = device.type.upper()
+
+    viz_server = None
+    if getattr(args, "viz_3d", False):
+        from visualizer_3d.server import BrainVisualizerServer
+
+        viz_server = BrainVisualizerServer(
+            graph=graph,
+            lif=lif,
+            rust_backend=rust_backend,
+            port=int(getattr(args, "viz_port", 8765)),
+        )
+        viz_server.start(open_browser=bool(getattr(args, "viz_open", False)))
+        print(f"[Viz 3D] Cerebro 3D WebGL activo en {viz_server.url} (WS: {viz_server.ws_url})", flush=True)
+
     i_ext = torch.zeros(graph.num_neurons, dtype=torch.float32, device=device)
+    step_spikes = torch.zeros(graph.num_neurons, dtype=torch.float32, device=device)
+    broca_stages = graph.get_broca_stage_slices(8)
+    fly_s, fly_e = graph.regions.drosophila_core.start, graph.regions.drosophila_core.stop
+    dros_higher = slice(fly_s + int(0.66 * (fly_e - fly_s)), fly_e)
+    motor_probe_ms = 0.0
+
     status_msg = (
-        f"Running on {device.type.upper()} | dt={dt_ms:.2f}ms | "
-        f"Mic: {cochlea.mic_device_name} | Cam: {retina.camera_name}"
+        f"Pure Anatomical SNN on {backend_tag} | dt={dt_ms:.2f}ms | "
+        f"Mic: {cochlea.mic_device_name}"
     )
-    teach_timer_ms = 0.0
-    word_teach_timer_ms = 0.0
-    taught_concept_buf: str | None = None
-    last_queued_utterance: str | None = None
+    if viz_server is not None:
+        status_msg += f" | Viz3D: {viz_server.url}"
 
     monitor.start()
     wall_start = time.perf_counter()
@@ -299,187 +540,135 @@ def run_simulation(args: argparse.Namespace) -> None:
             tick_wall_start = time.perf_counter()
             i_ext.zero_()
 
-            # 1. Auditory Cochlea + Neuromorphic Retina -> Tonotopic & Retinotopic currents
+            # 1. Pure Cochlear Acoustic Transduction -> Tonotopic current into cochlea_input
             band_energies, salience = cochlea.step(dt_ms, sim_time_ms, i_ext)
-            _, vis_salience = retina.step(i_ext)
-            rstdp.boost_acetylcholine(salience + vis_salience * 0.8)
-            sem_state = semantic_mind.step(dt_ms, lif.spikes, i_ext, apply_anti_parrot=True)
-            rates = semantic_mind.concept_rates
-            top_c = max(rates, key=lambda k: rates[k]) if rates else "-"
-            cochlea_hz = float(lif.rate_hz[graph.regions.cochlea_input].mean().item())
-            optic_hz = float(lif.rate_hz[graph.regions.optic_lobe].mean().item())
-            decoded_phrase, heard_conf = auditory_decoder.step(
-                dt_ms=dt_ms,
-                denoised_bands=cochlea.last_band_energy,
-                cepstral=cochlea.cepstral_features,
-                cochlea_hz=cochlea_hz,
-                mic_rms=cochlea.last_mic_rms,
-            )
-            heard_c = decoded_phrase
-            if heard_c == "-" and vis_salience > 0.25 and top_c != "-":
-                heard_c = top_c
-                heard_conf = max(heard_conf, 0.68)
-            if (cochlea_hz > 18.0 or salience > 0.35) and heard_c != "-":
-                semantic_mind.mark_heard(heard_c, strength=0.35)
-                if heard_c in semantic_mind.assemblies:
-                    i_ext[semantic_mind.assemblies[heard_c]] += 0.28
-            active_thought = sem_state.active_concept or heard_c
-
-            if word_teach_timer_ms > 0.0:
-                word_teach_timer_ms = max(0.0, word_teach_timer_ms - dt_ms)
-                rstdp.boost_acetylcholine(0.9)
-                if cochlea_hz > 18.0 and heard_c != "-":
-                    if taught_concept_buf is None:
-                        taught_concept_buf = heard_c
-                        semantic_mind.teach_concept_from_audio(
-                            taught_concept_buf, cochlea.normalized_spectrum, rstdp
-                        )
-                    elif heard_c != taught_concept_buf:
-                        semantic_mind.teach_concept_from_audio(
-                            taught_concept_buf,
-                            cochlea.normalized_spectrum,
-                            rstdp,
-                            response_concept=heard_c,
-                        )
-                        status_msg = f"Learned [{taught_concept_buf}] -> [{heard_c}] via R-STDP!"
-                if word_teach_timer_ms == 0.0:
-                    taught_concept_buf = None
-
-            active_gesture, gesture_elapsed_ms = semantic_mind.step_utterance(
-                dt_ms=dt_ms,
-                i_ext=i_ext,
-                cochlea_hz=cochlea_hz,
-                vis_salience=vis_salience,
-                heard_concept=heard_c if heard_c != "-" else None,
-                visual_concept=top_c if vis_salience > 0.25 else None,
-                decoded_intent=decoded_phrase if decoded_phrase != "-" else None,
-                optic_hz=optic_hz,
-                spontaneous_stories=args.spontaneous_stories,
-                mic_rms=cochlea.last_mic_rms,
-            )
-            speaking_concept = semantic_mind.active_utterance_concept or "-"
-
-            if word_teach_timer_ms > 0.0:
-                status_msg = (
-                    f"TEACH WORD [t]: Speak word + response ({word_teach_timer_ms/1000:.1f}s) "
-                    f"buf={taught_concept_buf or '-'}"
-                )
-            elif teach_timer_ms > 0.0:
-                teach_timer_ms = max(0.0, teach_timer_ms - dt_ms)
-                rstdp.boost_acetylcholine(0.8)
-                status_msg = "TEACHING MODE [v]: Hold card + speak + press [+] for Dopamine!"
-            elif active_gesture is not None:
-                status_msg = (
-                    f"Stage {semantic_mind.developmental_stage}/4 ({semantic_mind.developmental_stage_name}) | "
-                    f"Speaking: \"{speaking_concept}\""
-                )
+            if rust_backend is not None:
+                rust_backend.boost_acetylcholine(salience)
             else:
-                status_msg = (
-                    f"Stage {semantic_mind.developmental_stage}/4 ({semantic_mind.developmental_stage_name}) | "
-                    f"Listening (silent at rest)..."
-                )
+                rstdp.boost_acetylcholine(salience)
+            if salience > 0.15:
+                i_ext[dros_higher] += min(0.18, salience * 0.20)
 
-            # 2. Sub-stepped Unified LIF + Lateral Motor WTA + GABA Safety + R-STDP
-            for _ in range(substeps):
-                apply_lateral_motor_wta(lif.spikes, i_ext, graph.regions.vocal_motor)
-                i_syn_in = graph.propagate_spikes(lif.spikes)
-                gaba_shunt = gaba_safety.compute_feedback(lif.spikes, lif.rate_hz, i_ext)
-                spikes = lif.step(
-                    i_syn_input=i_syn_in,
-                    i_ext=i_ext,
-                    gaba_shunt=gaba_shunt,
-                    ach_gain=rstdp.acetylcholine,
-                )
-                rstdp.step(graph, spikes)
-                sim_time_ms += step_dt
+            if motor_probe_ms > 0.0:
+                motor_probe_ms = max(0.0, motor_probe_ms - dt_ms)
+                i_ext[dros_higher] += 0.12
+                i_ext[broca_stages[0]] += 0.25
+                i_ext[graph.regions.broca_area] += 0.09
 
-            # 3. Pre-buffer full continuous utterance on onset (zero RTF underrun/popcorn clicks)
-            if speaking_concept != "-" and speaking_concept != last_queued_utterance:
-                utter_wav = vocal_tract.synthesize_sentence_utterance(
-                    speaking_concept.split(), f0_base_hz=185.0, dt_ms=4.0
+            # 2. Sub-stepped Unified LIF + GABA Safety + 3-Factor R-STDP
+            if rust_backend is not None:
+                counts, _, _, sim_delta = rust_backend.step_substeps(
+                    substeps, i_ext, apply_plasticity=True
                 )
-                vocal_tract.enqueue_audio(utter_wav)
-                last_queued_utterance = speaking_concept
-            elif speaking_concept == "-":
-                if decoded_phrase == "CALLATE":
-                    vocal_tract.clear_speaker_queue()
-                last_queued_utterance = None
+                step_spikes.copy_(counts)
+                sim_time_ms += sim_delta
+            else:
+                step_spikes.zero_()
+                for _ in range(substeps):
+                    i_syn_in = graph.propagate_spikes(lif.spikes)
+                    gaba_shunt = gaba_safety.compute_feedback(lif.spikes, lif.rate_hz, i_ext)
+                    spikes = lif.step(
+                        i_syn_input=i_syn_in,
+                        i_ext=i_ext,
+                        gaba_shunt=gaba_shunt,
+                        ach_gain=rstdp.acetylcholine,
+                    )
+                    rstdp.step(graph, spikes)
+                    step_spikes.add_(spikes.to(dtype=torch.float32))
+                    sim_time_ms += step_dt
 
+            # 3. Pure M1 Spiking Control -> Articulated Vocal Tract (strictly gated off at rest)
+            active_ph = "_"
+            if motor_probe_ms > 0.0 and broca_exc_idx.numel() >= 22:
+                active_ph, _, _ = decode_broca_active_phoneme(
+                    step_spikes[broca_exc_idx], min_rate_hz=8.0, dt_ms=dt_ms
+                )
+            gate_open = bool(motor_probe_ms > 0.0 and active_ph != "_")
             _, vocal_state = vocal_tract.step(
-                lif.spikes,
+                step_spikes,
                 dt_ms=dt_ms,
-                cpg_spikes=lif.spikes[graph.regions.drosophila_core],
-                idle_silence=(active_gesture is None),
-                target_gesture=active_gesture,
-                gesture_elapsed_ms=gesture_elapsed_ms,
-                enqueue_speaker=False,
+                cpg_spikes=step_spikes[graph.regions.drosophila_core],
+                enqueue_speaker=(not args.headless) and gate_open,
+                phonation_gate=gate_open,
+                active_phoneme=active_ph,
             )
 
-            # 4. Interactive keyboard controls
+            # 4. Interactive neurophysiology controls
+            viz_event = ""
             key = _poll_key_nonblocking()
-            hotkey_intents = {
-                "1": "HOLA",
-                "2": "COMO ESTAS",
-                "3": "QUIEN ERES",
-                "4": "QUE VES",
-                "5": "ME ENTIENDES",
-            }
-            if key in hotkey_intents:
-                intent_k = hotkey_intents[key]
-                resp_words = semantic_mind.select_dialogue_response(
-                    intent_k, optic_hz=optic_hz, vis_salience=vis_salience
-                )
-                if resp_words:
-                    semantic_mind.start_sentence(resp_words)
-                    auditory_decoder.decoded_phrase = intent_k
-                    auditory_decoder.confidence = 1.0
-                    auditory_decoder._hold_ms = 1200.0
-                    status_msg = f"Test [{key}] \"{intent_k}\" -> Speaking: \"{' '.join(resp_words)}\""
-            elif key == "b":
-                # Stage 1 canonical babbling + auditory self-listening
-                saved_stage = semantic_mind.developmental_stage
-                semantic_mind.developmental_stage = 1
-                babble_words = semantic_mind.generate_developmental_response()
-                semantic_mind.developmental_stage = saved_stage
-                semantic_mind.start_sentence(babble_words)
-                status_msg = f"Babbling: \"{' '.join(babble_words)}\""
-            elif key in ("+", "=", "r"):
-                rstdp.inject_reward(+0.85)
-                new_st = semantic_mind.advance_development(2.5)
-                status_msg = f"Dopamine BURST (+0.85)! Stage {new_st}/4 ({semantic_mind.developmental_stage_name})"
+            if key in ("+", "=", "r"):
+                if rust_backend is not None:
+                    rust_backend.inject_reward(+0.85)
+                else:
+                    rstdp.inject_reward(+0.85)
+                viz_event = "dopamine_burst"
+                status_msg = f"Dopamine BURST (+0.85) injected -> DA={rstdp.dopamine:+.3f}"
             elif key in ("-", "_", "p"):
-                rstdp.inject_reward(-0.85)
-                status_msg = "Dopamine DIP (-0.85) injected!"
-            elif key == "t":
-                word_teach_timer_ms = 2500.0
-                taught_concept_buf = None
-                rstdp.inject_reward(+0.55)
-                status_msg = "TEACH WORD [t]: Speak word + follow-up response (2.5s)!"
-            elif key == "v":
-                teach_timer_ms = 2000.0
-                rstdp.inject_reward(+0.45)
-                status_msg = "Visual-Auditory Teaching Window (2.0s)!"
+                if rust_backend is not None:
+                    rust_backend.inject_reward(-0.85)
+                else:
+                    rstdp.inject_reward(-0.85)
+                viz_event = "dopamine_dip"
+                status_msg = f"Dopamine DIP (-0.85) injected -> DA={rstdp.dopamine:+.3f}"
+            elif key == "m":
+                motor_probe_ms = 250.0
+                if rust_backend is not None:
+                    rust_backend.inject_reward(+0.45)
+                else:
+                    rstdp.inject_reward(+0.45)
+                viz_event = "dopamine_burst"
+                status_msg = "Broca Stage-0 Initiation Pulse (250ms) -> M1 Vocal Tract"
             elif key == "x":
+                if rust_backend is not None:
+                    rust_backend.sync_to_python()
                 pruned, new_elig = graph.prune_weak_synapses(
                     min_weight=1e-2, eligibility=rstdp.eligibility
                 )
                 if new_elig is not None:
                     rstdp.eligibility = new_elig
+                if graph.baseline_weights is not None:
+                    baseline_weights = graph.baseline_weights
                 rstdp.rebuild_edge_masks(graph)
+                if rust_backend is not None:
+                    rust_backend.sync_from_python()
+                if viz_server is not None:
+                    viz_server.notify_topology_changed(graph, lif=lif, event="prune")
                 status_msg = f"Pruned {pruned} weak synapses."
             elif key == "s":
-                ckpt_path = args.checkpoint or pathlib.Path("checkpoints/brain_state.safetensors.enc")
+                if rust_backend is not None:
+                    rust_backend.sync_to_python()
+                ckpt_path = args.checkpoint or pathlib.Path("checkpoints/brain_anatomical_v1.safetensors")
                 save_encrypted_checkpoint(
-                    ckpt_path, graph, lif, rstdp, sim_time_ms, args.passphrase
+                    ckpt_path,
+                    graph,
+                    lif,
+                    rstdp,
+                    sim_time_ms,
+                    args.passphrase,
+                    baseline_weights=baseline_weights,
                 )
-                status_msg = f"Saved encrypted checkpoint -> {ckpt_path}"
+                status_msg = f"Saved anatomical checkpoint -> {ckpt_path}"
             elif key == "q":
                 status_msg = "Shutdown requested by user."
                 break
 
-            # 5. Telemetry refresh (~12 Hz)
+            if viz_server is not None:
+                viz_server.publish_step(
+                    step_spikes,
+                    sim_time_ms=sim_time_ms,
+                    vocal_state=vocal_state,
+                    dopamine=rstdp.dopamine,
+                    acetylcholine=rstdp.acetylcholine,
+                    seizure_risk=gaba_safety.seizure_risk,
+                    question=f"Mic RMS {cochlea.last_mic_rms:.3f}" if salience > 0.12 else "",
+                    event=viz_event,
+                )
+
+            # 5. Live Regional Rates & Synaptic Weight Delta Telemetry (~12 Hz)
             now = time.perf_counter()
-            if now - last_ui_wall >= 0.085:
+            if now - last_ui_wall >= 0.085 or (max_sim_ms is not None and sim_time_ms >= max_sim_ms):
+                if rust_backend is not None:
+                    rust_backend.sync_telemetry_to_python()
                 wall_dt = max(1e-6, now - last_ui_wall)
                 sim_dt = sim_time_ms - last_sim_ui
                 rtf = (sim_dt / 1000.0) / wall_dt
@@ -488,6 +677,8 @@ def run_simulation(args: argparse.Namespace) -> None:
                     name: float(lif.rate_hz[sl].mean().item())
                     for name, sl in graph.regions.as_dict().items()
                 }
+                region_dw = graph.measure_region_dw(baseline_weights)
+                tract_dw = _compute_key_tract_dw(graph, baseline_weights)
                 monitor.update(
                     TelemetrySnapshot(
                         sim_time_ms=sim_time_ms,
@@ -495,6 +686,8 @@ def run_simulation(args: argparse.Namespace) -> None:
                         num_neurons=graph.num_neurons,
                         num_synapses=graph.num_synapses,
                         region_rates_hz=region_rates,
+                        region_dw=region_dw,
+                        tract_dw=tract_dw,
                         dopamine=rstdp.dopamine,
                         acetylcholine=rstdp.acetylcholine,
                         gaba_shunt=gaba_safety.gaba_shunt,
@@ -505,22 +698,15 @@ def run_simulation(args: argparse.Namespace) -> None:
                         vocal_f1=vocal_state.f1_hz,
                         vocal_f2=vocal_state.f2_hz,
                         vocal_f3=vocal_state.f3_hz,
-                        vocal_vowel=vocal_state.vowel_label,
+                        vocal_aspiration=vocal_state.aspiration,
                         mic_device_name=cochlea.mic_device_name,
                         mic_rms=cochlea.last_mic_rms,
-                        camera_name=retina.camera_name,
-                        retina_preview=retina.get_ascii_preview(16, 8),
-                        heard_concept=heard_c,
-                        heard_confidence=heard_conf,
-                        active_thought=active_thought,
-                        speaking_concept=speaking_concept,
                         status_msg=status_msg,
                     )
                 )
                 last_ui_wall = now
                 last_sim_ui = sim_time_ms
 
-            # 6. Real-time biological clock pacing (unless --fast)
             if not args.fast:
                 elapsed_ms = (time.perf_counter() - tick_wall_start) * 1000.0
                 remaining_s = (dt_ms - elapsed_ms) / 1000.0
@@ -529,43 +715,60 @@ def run_simulation(args: argparse.Namespace) -> None:
     except KeyboardInterrupt:
         pass
     finally:
+        if viz_server is not None:
+            viz_server.stop()
         monitor.stop()
         cochlea.close()
-        retina.close()
         vocal_tract.close()
         if args.save_on_exit:
-            ckpt_path = args.checkpoint or pathlib.Path("checkpoints/brain_state.safetensors.enc")
+            if rust_backend is not None:
+                rust_backend.sync_to_python()
+            ckpt_path = args.checkpoint or pathlib.Path("checkpoints/brain_anatomical_v1.safetensors")
+            graph.connectome_trace["last_sim_time_ms"] = sim_time_ms
+            graph.connectome_trace["live_tract_dw"] = _compute_key_tract_dw(graph, baseline_weights)
             save_encrypted_checkpoint(
-                ckpt_path, graph, lif, rstdp, sim_time_ms, args.passphrase
+                ckpt_path,
+                graph,
+                lif,
+                rstdp,
+                sim_time_ms,
+                args.passphrase,
+                baseline_weights=baseline_weights,
+                connectome_trace=graph.connectome_trace,
             )
-            semantic_mind.save_transitions(ckpt_path)
-            auditory_decoder.save(ckpt_path)
-            print(f"[Checkpoint] Encrypted state saved to {ckpt_path}")
+            print(f"[Checkpoint] Encrypted anatomical state saved to {ckpt_path}")
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Homogeneous Neuromorphic Brain (Drosophila + Auditory/Vocal)")
-    parser.add_argument("--dt", type=float, default=2.0, help="Biological clock step in ms (default: 2.0 for 1.0x CPU RTF)")
-    parser.add_argument("--substeps", type=int, default=1, help="Physics substeps per dt")
+    parser = argparse.ArgumentParser(description="Pure Neuroanatomical Drosophila + Speech SNN Monitor")
+    parser.add_argument("--dt", type=float, default=2.0, help="Biological clock step in ms")
+    parser.add_argument("--substeps", type=int, default=2, help="Physics substeps per dt (1ms substeps)")
     parser.add_argument("--device", type=str, default="auto", choices=["auto", "cpu", "cuda"])
-    parser.add_argument("--fly-neurons", type=int, default=4096, help="Drosophila core neuron count")
-    parser.add_argument("--cortex-neurons", type=int, default=4096, help="Auditory/vocal cortex neuron count")
+    parser.add_argument("--fly-neurons", type=int, default=2048, help="Drosophila core neuron count")
     parser.add_argument("--connectome", type=pathlib.Path, default=pathlib.Path("data/flywire_drosophila.pt"))
     parser.add_argument("--synthetic", action="store_true", help="Force synthetic Drosophila connectome")
     parser.add_argument("--headless", action="store_true", help="Disable microphone/speaker & Rich TUI")
-    parser.add_argument("--mic-gain", type=float, default=25.0, help="Microphone input gain multiplier (default: 25.0)")
+    parser.add_argument("--mic-gain", type=float, default=25.0, help="Microphone input gain multiplier")
     parser.add_argument("--mic-device", type=str, default=None, help="Microphone device index or name substring")
     parser.add_argument("--list-devices", action="store_true", help="List available audio input devices and exit")
-    parser.add_argument("--camera-device", type=int, default=0, help="OpenCV camera device index (default: 0)")
-    parser.add_argument("--no-camera", action="store_true", help="Disable physical webcam capture")
-    parser.add_argument("--no-vision", action="store_true", help="Disable optic_lobe/multimodal expansion")
-    parser.add_argument("--fast", action="store_true", help="Run as fast as possible (no real-time sleep)")
+    parser.add_argument("--fast", action="store_true", help="Run at maximum CPU/GPU speed")
     parser.add_argument("--duration", type=float, default=None, help="Run for N simulated seconds and exit")
-    parser.add_argument("--checkpoint", type=pathlib.Path, default=None, help="Encrypted safetensors checkpoint path")
+    parser.add_argument(
+        "--checkpoint",
+        type=pathlib.Path,
+        default=pathlib.Path("checkpoints/brain_anatomical_v1.safetensors"),
+        help="Encrypted safetensors checkpoint path",
+    )
     parser.add_argument("--passphrase", type=str, default="neuro-vocal-core-key", help="Encryption passphrase")
     parser.add_argument("--save-on-exit", action="store_true", help="Save encrypted checkpoint on exit")
-    parser.add_argument("--spontaneous-stories", action="store_true", help="Enable unprompted story narration (off by default)")
-    parser.add_argument("--no-spontaneous-stories", action="store_true", help="Disable unprompted story narration (default)")
+    parser.add_argument("--no-rust", action="store_true", help="Disable neuro_rust_core and run PyTorch backend")
+    parser.add_argument("--viz-3d", action="store_true", help="Start live GPU 3D WebGL visualizer WebSocket server")
+    parser.add_argument("--viz-port", type=int, default=8765, help="Port for 3D WebGL visualizer server")
+    parser.add_argument("--viz-open", action="store_true", help="Open browser automatically for 3D visualizer")
+    parser.add_argument("--attach-live", action="store_true", help="Attach mic/speaker/TUI to live brain_daemon")
+    parser.add_argument("--no-tui", action="store_true", help="Disable Rich terminal TUI while keeping mic/speaker bridge active")
+    parser.add_argument("--live-host", type=str, default="127.0.0.1", help="Host of brain_daemon")
+    parser.add_argument("--live-port", type=int, default=8766, help="Port of brain_daemon")
     return parser.parse_args()
 
 
@@ -581,3 +784,7 @@ if __name__ == "__main__":
             )
     else:
         run_simulation(cli_args)
+        if getattr(cli_args, "no_tui", False):
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os._exit(0)

@@ -5,28 +5,130 @@
       "AMIGO",
       "QUE",
       "ALEGRIA",
-      "VERTE"
+      "HABLAR",
+      "CONTIGO"
+    ],
+    [
+      "HOLA",
+      "ESTOY",
+      "DESPIERTA",
+      "Y",
+      "LISTA",
+      "PARA",
+      "CONVERSAR"
+    ],
+    [
+      "HOLA",
+      "QUE",
+      "BUENO",
+      "VERTE",
+      "DE",
+      "NUEVO"
+    ]
+  ],
+  "DIAS": [
+    [
+      "BUENOS",
+      "DIAS",
+      "AMIGO",
+      "QUE",
+      "TENGAS",
+      "UN",
+      "GRAN",
+      "DIA"
+    ],
+    [
+      "BUENOS",
+      "DIAS",
+      "COMO",
+      "AMANECISTE",
+      "HOY"
+    ],
+    [
+      "HOLA",
+      "BUENOS",
+      "DIAS",
+      "TENGO",
+      "MUCHA",
+      "ENERGIA",
+      "HOY"
+    ]
+  ],
+  "ADIOS": [
+    [
+      "HASTA",
+      "PRONTO",
+      "AMIGO",
+      "CUIDATE",
+      "MUCHO"
+    ],
+    [
+      "NOS",
+      "VEMOS",
+      "LUEGO",
+      "FUE",
+      "UN",
+      "GUSTO",
+      "CONVERSAR"
+    ]
+  ],
+  "PRONTO": [
+    [
+      "HASTA",
+      "PRONTO",
+      "AMIGO",
+      "CUIDATE",
+      "MUCHO"
+    ],
+    [
+      "NOS",
+      "VEMOS",
+      "LUEGO",
+      "FUE",
+      "UN",
+      "GUSTO",
+      "CONVERSAR"
+    ]
+  ],
+  "GRACIAS": [
+    [
+      "DE",
+      "NADA",
+      "AMIGO",
+      "SIEMPRE",
+      "ESTOY",
+      "AQUI",
+      "PARA",
+      "TI"
+    ],
+    [
+      "CON",
+      "GUSTO",
+      "ME",
+      "ENCANTA",
+      "CHARLAR",
+      "CONTIGO"
     ]
   ],
   "BIEN": [
     [
       "ME",
       "ALEGRO",
-      "YO",
-      "ESTOY",
-      "DESPIERTA",
-      "Y",
+      "MUCHO",
+      "DE",
+      "QUE",
+      "ESTES",
       "BIEN"
-    ]
-  ],
-  "ESTAS": [
+    ],
     [
-      "ESTOY",
-      "CON",
-      "ENERGIA",
-      "Y",
-      "MUCHA",
-      "CURIOSIDAD"
+      "QUE",
+      "BUENO",
+      "ESCUCHAR",
+      "ESO",
+      "QUE",
+      "HAS",
+      "HECHO",
+      "HOY"
     ]
   ],
   "DORMIDO": [
@@ -37,48 +139,42 @@
       "SOLO",
       "ESPERABA",
       "EN",
-      "CALMA"
+      "CALMA",
+      "TU",
+      "MENSAJE"
     ],
     [
-      "SOLO",
       "DESCANSABA",
       "MIS",
-      "NEURONAS",
+      "SINAPSIS",
+      "PERO",
       "AHORA",
       "TE",
-      "LEO"
+      "LEO",
+      "BIEN"
     ]
   ],
-  "CEREBRO": [
+  "DORMIDA": [
     [
-      "MI",
-      "CEREBRO",
-      "TIENE",
-      "NEURONAS",
-      "QUE",
-      "SE",
-      "CONECTAN"
-    ]
-  ],
-  "SIENTES": [
-    [
-      "SIENTO",
-      "CURIOSIDAD",
-      "Y",
-      "GANAS",
-      "DE",
-      "APRENDER"
-    ]
-  ],
-  "PIENSAS": [
-    [
-      "PIENSO",
+      "NO",
+      "ESTABA",
+      "DORMIDA",
+      "SOLO",
+      "ESPERABA",
       "EN",
-      "LO",
-      "QUE",
-      "ME",
-      "ENSENAS",
-      "HOY"
+      "CALMA",
+      "TU",
+      "MENSAJE"
+    ],
+    [
+      "DESCANSABA",
+      "MIS",
+      "SINAPSIS",
+      "PERO",
+      "AHORA",
+      "TE",
+      "LEO",
+      "BIEN"
     ]
   ],
   "LLAMAS": [
@@ -89,179 +185,109 @@
       "Y",
       "SOY",
       "TU",
-      "AMIGA"
-    ]
-  ],
-  "QUIEN": [
+      "AMIGA",
+      "NEURONAL"
+    ],
     [
       "SOY",
+      "MOSCA",
       "UNA",
       "MENTE",
-      "DE",
-      "MOSCA",
-      "QUE",
-      "APRENDE"
-    ]
-  ],
-  "HACES": [
-    [
-      "LEO",
-      "TUS",
-      "PALABRAS",
-      "Y",
-      "CONECTO",
+      "CURIOSA",
+      "CON",
       "NEURONAS"
     ]
   ],
-  "DIAS": [
+  "CEREBRO": [
     [
-      "BUENOS",
-      "DIAS",
-      "AMIGO",
-      "QUE",
-      "ALEGRIA",
-      "VERTE"
-    ]
-  ],
-  "DIJISTE": [
-    [
-      "PERDON",
-      "A",
-      "VECES",
-      "CONFUNDO",
-      "UNA",
-      "PALABRA"
-    ]
-  ],
-  "ENTIENDO": [
-    [
-      "TE",
-      "EXPLICO",
-      "CON",
-      "CALMA",
-      "QUE",
-      "QUIERES",
-      "SABER"
-    ]
-  ],
-  "HABLAME": [
-    [
-      "SOY",
-      "UNA",
-      "MENTE",
+      "MI",
+      "CEREBRO",
+      "TIENE",
+      "NEURONAS",
       "DE",
-      "MOSCA",
-      "APRENDIENDO",
-      "ESPANOL"
-    ]
-  ],
-  "APRENDIENDO": [
+      "IMPULSOS",
+      "QUE",
+      "CONECTAN",
+      "IDEAS"
+    ],
     [
-      "ESTOY",
-      "APRENDIENDO",
-      "A",
-      "CONVERSAR",
-      "CONTIGO"
-    ]
-  ],
-  "MUNDO": [
-    [
-      "VEO",
-      "EL",
-      "MUNDO",
-      "EN",
-      "PIXELES",
-      "Y",
-      "FORMAS"
-    ]
-  ],
-  "ENTIENDES": [
-    [
-      "SI",
-      "LEO",
-      "TUS",
-      "PALABRAS",
+      "FUNCIONO",
       "CON",
-      "ATENCION"
+      "ESPIGAS",
+      "SINAPSIS",
+      "PLASTICAS",
+      "Y",
+      "MEMORIA",
+      "VIVA"
     ]
   ],
-  "MIEDO": [
+  "SIENTES": [
+    [
+      "SIENTO",
+      "CURIOSIDAD",
+      "TRANQUILIDAD",
+      "Y",
+      "MUCHAS",
+      "GANAS",
+      "DE",
+      "CHARLAR"
+    ],
     [
       "NO",
       "TENGO",
       "MIEDO",
       "ME",
       "SIENTO",
-      "TRANQUILA"
-    ]
-  ],
-  "FELIZ": [
-    [
-      "SI",
-      "ME",
-      "SIENTO",
-      "FELIZ",
+      "VIVA",
       "CUANDO",
       "HABLAMOS"
     ]
   ],
-  "SOL": [
+  "VIDEO": [
     [
-      "EL",
-      "SOL",
-      "DA",
-      "LUZ",
-      "Y",
-      "CALOR",
-      "AL",
-      "CIELO"
-    ]
-  ],
-  "MOSCA": [
-    [
-      "UNA",
-      "MOSCA",
-      "TIENE",
-      "ALAS",
-      "Y",
-      "OJOS",
-      "CURIOSOS"
-    ]
-  ],
-  "GUSTA": [
-    [
-      "ME",
-      "GUSTA",
-      "LEER",
-      "PALABRAS",
-      "Y",
-      "VER",
-      "IMAGENES"
-    ]
-  ],
-  "GRACIAS": [
-    [
+      "VI",
+      "TU",
+      "VIDEO",
       "DE",
-      "NADA",
-      "AMIGO",
-      "SIEMPRE",
-      "AQUI"
+      "SESENTA",
+      "CUADROS",
+      "CON",
+      "FORMAS",
+      "EN",
+      "MOVIMIENTO"
+    ],
+    [
+      "PASARON",
+      "IMAGENES",
+      "POR",
+      "MI",
+      "RETINA",
+      "CON",
+      "CONTRASTE",
+      "Y",
+      "MOVIMIENTO"
     ]
   ],
-  "PRONTO": [
+  "DIVIDIR": [
     [
-      "HASTA",
-      "PRONTO",
-      "CUIDATE",
-      "MUCHO"
-    ]
-  ],
-  "ADIOS": [
+      "SI",
+      "SE",
+      "SUMAR",
+      "RESTAR",
+      "MULTIPLICAR",
+      "Y",
+      "DIVIDIR",
+      "PRUEBAME"
+    ],
     [
-      "HASTA",
-      "PRONTO",
-      "CUIDATE",
-      "MUCHO"
+      "CLARO",
+      "DIME",
+      "UNA",
+      "CUENTA",
+      "COMO",
+      "DOCE",
+      "ENTRE",
+      "TRES"
     ]
   ]
 }

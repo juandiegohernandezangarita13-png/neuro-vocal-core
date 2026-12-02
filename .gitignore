@@ -2,6 +2,26 @@
 __pycache__/
 .pytest_cache/
 *.pyc
+
+# Rust build artifacts & compiled native extensions
+target/
+*.so
+*.pyd
+*.dll
+*.dll.a
+
+# Logs & generated audio caches
+logs/
+*.log
+data/qa_wavs/
+
+# Heavy local models & credentials
+models/*.gguf
+*.gguf
+*.bin
+*.key
+*.pem
+
 exports/
 media/
 # Keep only the final mentored conversational checkpoint
